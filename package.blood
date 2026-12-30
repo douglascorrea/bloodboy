@@ -1,0 +1,22 @@
+Package {
+    name: "bloodboy"
+    version: "0.1.0"
+    toolchain: "0.0.27"
+    entry: "bloodboy.main"
+    deps: [
+        Dep { name: "zip", source: .Blood },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
+        Dep { name: "image", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "alcOpenDevice", "alcCloseDevice", "alcCreateContext", "alcDestroyContext", "alcMakeContextCurrent",
+            "alGenSources", "alDeleteSources", "alGenBuffers", "alDeleteBuffers", "alGetSourcei",
+            "alSourceQueueBuffers", "alSourceUnqueueBuffers", "alBufferData", "alSourcePlay", "alSourceStop", "alGetError",
+        ]
+        macos: Link { frameworks: ["OpenAL"] }
+        linux: Link { libs: ["openal"] }
+        windows: Link { libs: ["OpenAL32"] }
+    }
+}

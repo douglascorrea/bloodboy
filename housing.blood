@@ -1,0 +1,305 @@
+namespace bloodboy
+
+priv fn stripes(mut v: ui.View<Action>, key: str) {
+    v.col(key, ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        v.rect("upper", ui.Box { h: .Fixed { pt: 2.0 }, style: fill(mut v, 0xdb537b, 1.0) })
+        v.rect("lower", ui.Box { h: .Fixed { pt: 2.0 }, style: fill(mut v, 0x94a0d8, 1.0) })
+    }
+}
+
+priv fn help_row(mut v: ui.View<Action>, key: str, title: str, keys: str) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+        label(mut v, "name", title, 13.0, ui.FACE_MEDIUM, 0xeff0f6)
+        label(mut v, "keys", keys, 12.0, ui.FACE_MONO, 0xbdcefc)
+    }
+}
+
+priv fn help_screen(p: Panel, mut v: ui.View<Action>, width: f32, height: f32) {
+    v.col(if p.second { "help2" } else { "help" }, ui.Box {
+        w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: fill(mut v, 0x202332, 1.0),
+        pad: ui.Insets.xy(24.0, 6.0), justify: .Center,
+    }) { mut v =>
+        v.row("title", ui.Box { align: .Center, justify: .SpaceBetween, h: .Fixed { pt: 38.0 } }) { mut v =>
+            label(mut v, "keys", "Keyboard", 18.0, ui.FACE_BOLD, 0xffffff)
+            pill(mut v, "close", "", "Done", 58.0, true, .Help)
+        }
+        help_row(mut v, "movement", "Move", if p.second { "W A S D" } else { "Arrow keys" })
+        help_row(mut v, "game", "A / B", if p.second { "H / G" } else { "X / Z" })
+        help_row(mut v, "menu", "Start / Select", if p.second { "Y / T" } else { "Return / Space" })
+        help_row(mut v, "time", "Pause / Frame step", "P / N")
+        help_row(mut v, "hold", "Rewind / 3×", "Hold ⌫ / Tab")
+        help_row(mut v, "states", "Save / Load", "F5 / F8")
+        help_row(mut v, "slot", "Next slot", "V")
+        help_row(mut v, "screen", "Palette / Mute", "C / M")
+        help_row(mut v, "reset", "Open / Reset", "O / R")
+        if height > 340.0 {
+            help_row(mut v, "image", "Screenshot", if p.linked { "U" } else { "S" })
+            help_row(mut v, "focus", "Screen only / Help", if p.linked { "F / ?" } else { "F / H" })
+            help_row(mut v, "pair", "Link / Unlink", "L")
+            help_row(mut v, "full", "Full screen", "⌃ ⌘ F")
+        }
+    }
+}
+
+priv fn panel_status(p: Panel) -> str {
+    if !p.notice.is_empty() { return p.notice.clone() }
+    if p.help { return "KEYBOARD" }
+    if p.back { return "REWIND" }
+    if p.paused { return "PAUSED" }
+    if p.boot < BOOT_FRAMES { return "POWER ON" }
+    if p.turbo { return "3× SPEED" }
+    p.title.clone()
+}
+
+priv fn lcd(p: Panel, mut v: ui.View<Action>, width: f32, height: f32) {
+    if p.help { help_screen(p, mut v, width, height); return }
+    v.image(if p.second { "lcd2" } else { "lcd" }, ui.Size { w: width, h: height }, p.lcd)
+    v.describe_image(if p.second { "Player two display" } else { "Game Boy display" })
+}
+
+priv fn bezel(p: Panel, mut v: ui.View<Action>, width: f32, height: f32) {
+    let style = v.style(ui.Style {
+        radii: .Some(ui.CornerRadii.new(17.0, 17.0, 43.0, 17.0)),
+        bg: .Some(ink(BEZEL)), border: .Some(ink(0x373845)), border_w: 1.0,
+        shadow_dy: 2.0, shadow_blur: 1.0, shadow_alpha: 0.13,
+    })
+    v.col("bezel", ui.Box { w: .Fill, h: .Fixed { pt: height + 74.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        v.row("badge", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 31.0 }, gap: 13.0, align: .Center }) { mut v =>
+            stripes(mut v, "left")
+            label(mut v, "spec", if p.second { "P2   •   W A S D" } else if p.linked { "P1   •   ARROWS" } else { "DOT MATRIX  •  STEREO" }, 10.0, ui.FACE_BOLD, 0xe0deed)
+            stripes(mut v, "right")
+        }
+        v.col("glass", ui.Box {
+            w: .Hug, h: .Hug, style: fill(mut v, 0x20212b, 7.0), pad: ui.Insets.all(5.0),
+        }) { mut v =>
+            lcd(p, mut v, width, height)
+        }
+        v.row("line", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 33.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("led", ui.Box { w: .Fixed { pt: 64.0 }, gap: 6.0, align: .Center }) { mut v =>
+                v.rect("light", ui.Box {
+                    w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 },
+                    style: fill(mut v, if p.paused { 0xeebc5a } else { 0xff5369 }, 4.0),
+                })
+                label(mut v, "power", if p.second { "P2" } else if p.linked { "P1" } else { "POWER" }, 10.0, ui.FACE_SEMIBOLD, 0xd4d3dd)
+            }
+            let name = panel_status(p)
+            label(mut v, "game", name, 11.0, ui.FACE_MONO, 0xf7f6fa)
+            v.row("model", ui.Box { w: .Fixed { pt: 64.0 }, justify: .End }) { mut v =>
+                label(mut v, "id", if p.color { "CGB" } else { "DMG" }, 11.0, ui.FACE_BOLD, 0xd4d3dd)
+            }
+        }
+    }
+}
+
+priv fn arm(mut v: ui.View<Action>, key: str, sym: str, mask: u16, pressed: u16, corners: ui.CornerRadii) {
+    let down = pressed & mask != 0
+    let style = v.style(ui.Style {
+        radii: .Some(corners), bg: .Some(ink(if down { 0x13141b } else { 0x31323c })),
+        hover_bg: .Some(ink(if down { 0x17181f } else { 0x3e404c })),
+        pressed_bg: .Some(ink(0x181920)),
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, style, justify: .Center, align: .Center,
+    }) { mut v =>
+        icon(mut v, sym, 13.0, if down { 0xf6f2e9 } else { 0x93939c })
+    }
+    hold(mut v, mask)
+    v.describe_label(key)
+}
+
+priv fn dpad(mut v: ui.View<Action>, pressed: u16, unit: u16) {
+    let well = v.style(ui.Style {
+        radius: 75.0, bg: .Some(ink(0xdcdad2)), border: .Some(ink(0xd1cfc8)), border_w: 1.0,
+    })
+    v.col("dpad", ui.Box {
+        w: .Fixed { pt: 144.0 }, h: .Fixed { pt: 144.0 }, align: .Center, justify: .Center, style: well,
+    }) { mut v =>
+        arm(mut v, "up", "arrowtriangle.up.fill", 4 * unit, pressed, ui.CornerRadii.new(7.0, 7.0, 0.0, 0.0))
+        v.row("axes", ui.Box { w: .Hug, align: .Center }) { mut v =>
+            arm(mut v, "left", "arrowtriangle.left.fill", 2 * unit, pressed, ui.CornerRadii.new(7.0, 0.0, 0.0, 7.0))
+            v.row("hub", ui.Box {
+                w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: fill(mut v, 0x31323c, 0.0),
+            }) { mut v =>
+                v.rect("center", ui.Box {
+                    w: .Fixed { pt: 25.0 }, h: .Fixed { pt: 25.0 },
+                    style: fill(mut v, 0x25262f, 13.0),
+                })
+            }
+            arm(mut v, "right", "arrowtriangle.right.fill", unit, pressed, ui.CornerRadii.new(0.0, 7.0, 7.0, 0.0))
+        }
+        arm(mut v, "down", "arrowtriangle.down.fill", 8 * unit, pressed, ui.CornerRadii.new(0.0, 0.0, 7.0, 7.0))
+    }
+}
+
+priv fn game_key(mut v: ui.View<Action>, name: str, key: str, mask: u16, pressed: u16, offset: f32) {
+    let down = pressed & mask != 0
+    let style = v.style(ui.Style {
+        radius: 34.0, bg: .Some(ink(if down { 0x8e153f } else { RUBY })),
+        hover_bg: .Some(ink(if down { 0x8e153f } else { 0xc22752 })),
+        pressed_bg: .Some(ink(0x8e153f)), border_w: 2.0, border: .Some(ink(0x951641)),
+        shadow_dy: if down { 1.0 } else { 4.0 }, shadow_blur: 3.0, shadow_alpha: 0.28,
+    })
+    v.col(name, ui.Box { w: .Hug, h: .Fixed { pt: 140.0 }, align: .Center, gap: 7.0, pad: ui.Insets { top: offset } }) { mut v =>
+        v.row("key", ui.Box {
+            w: .Fixed { pt: 65.0 }, h: .Fixed { pt: 65.0 }, align: .Center, justify: .Center, style,
+        }) { mut v =>
+            label(mut v, "glyph", name, 25.0, ui.FACE_BOLD, 0xffecf2)
+        }
+        hold(mut v, mask)
+        v.describe_label(name)
+        label(mut v, "binding", key, 12.0, ui.FACE_BOLD, NAVY)
+    }
+}
+
+priv fn menu_key(mut v: ui.View<Action>, name: str, key: str, mask: u16, pressed: u16) {
+    let down = pressed & mask != 0
+    let style = v.style(ui.Style {
+        radius: 12.0, bg: .Some(ink(if down { 0x54535c } else { 0x797984 })),
+        hover_bg: .Some(ink(0x6b6b75)), pressed_bg: .Some(ink(0x54535c)),
+        shadow_dy: if down { 0.0 } else { 2.0 }, shadow_blur: 1.0, shadow_alpha: 0.3,
+    })
+    v.col(name, ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.row("button", ui.Box {
+            w: .Fixed { pt: 63.0 }, h: .Fixed { pt: 23.0 }, style, align: .Center, justify: .Center,
+        }) { mut v =>
+            label(mut v, "binding", key, 10.0, ui.FACE_SEMIBOLD, 0xf9f8f4)
+        }
+        hold(mut v, mask)
+        v.describe_label(name)
+        label(mut v, "name", name, 11.0, ui.FACE_BOLD, NAVY)
+    }
+}
+
+priv fn gamepad(p: Panel, mut v: ui.View<Action>) {
+    let pressed = p.buttons | p.pointer
+    let unit: u16 = if p.second { 256 } else { 1 }
+    v.row("controls", ui.Box {
+        h: .Fixed { pt: 174.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(6.0, 0.0),
+    }) { mut v =>
+        dpad(mut v, pressed, unit)
+        v.row("menu", ui.Box { w: .Hug, gap: 12.0, pad: ui.Insets { top: 55.0 } }) { mut v =>
+            menu_key(mut v, "SELECT", if p.second { "T" } else { "Space" }, 64 * unit, pressed)
+            menu_key(mut v, "START", if p.second { "Y" } else { "Return" }, 128 * unit, pressed)
+        }
+        v.row("ab", ui.Box { w: .Hug, gap: 13.0 }) { mut v =>
+            game_key(mut v, "B", if p.second { "G" } else { "Z" }, 32 * unit, pressed, 48.0)
+            game_key(mut v, "A", if p.second { "H" } else { "X" }, 16 * unit, pressed, 12.0)
+        }
+    }
+}
+
+priv fn held_control(mut v: ui.View<Action>, key: str, sym: str, active: bool, down: Action, up: Action) {
+    v.row(key, ui.Box {
+        w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 36.0 }, style: pill_style(mut v, active),
+        align: .Center, justify: .Center,
+    }) { mut v =>
+        icon(mut v, sym, 16.0, if active { 0xffffff } else { INK })
+    }
+    press_button(mut v, down, up)
+    v.describe_label(if down is .Turbo { "Hold for triple speed" } else { "Hold to rewind" })
+}
+
+priv fn toolbar(p: Panel, mut v: ui.View<Action>) {
+    v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v, 0xcccac3, 0.0) })
+    v.row("tools", ui.Box { h: .Fixed { pt: 59.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("time", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            held_control(mut v, "rewind", "backward.fill", p.back, .Back { down: true }, .Back { down: false })
+            pill(mut v, "pause", if p.paused { "play.fill" } else { "pause.fill" }, "", 38.0, p.paused, .Pause)
+            held_control(mut v, "turbo", "forward.fill", p.turbo, .Turbo { down: true }, .Turbo { down: false })
+        }
+        v.row("states", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            pill(mut v, "save", "square.and.arrow.down", "Save", 69.0, false, .Save)
+            pill(mut v, "slot", "", "Slot ${p.slot}", 55.0, false, .Slot)
+            pill(mut v, "load", "arrow.up.square", "Load", 68.0, false, .Load)
+        }
+        if !p.color || (p.linked && !p.color2) {
+            v.row("palette", ui.Box {
+                w: .Hug, h: .Fixed { pt: 36.0 }, pad: ui.Insets.xy(8.0, 0.0),
+                style: pill_style(mut v, false), align: .Center, gap: 6.0,
+            }) { mut v =>
+                v.row("colors", ui.Box { w: .Hug }) { mut v =>
+                    for i in 0..4u64 {
+                        v.rect("s$i", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 15.0 },
+                            style: fill(mut v, PALETTES[p.palette * 4 + i], 0.0) })
+                    }
+                }
+                label(mut v, "name", PALETTE_NAMES[p.palette], 13.0, ui.FACE_SEMIBOLD, INK)
+            }
+            v.on_click(.Palette)
+            v.describe_label("Change display palette")
+        }
+        pill(mut v, "reset", "arrow.counterclockwise", "", 36.0, false, .Reset)
+    }
+}
+
+priv fn lcd_scale(width: f32, height: f32, focus: bool) -> u64 {
+    let w = width - (if focus { 0.0f32 } else { 104.0f32 })
+    let h = height - (if focus { 0.0f32 } else { 374.0f32 })
+    std.num.max(1u64, std.num.min((w / 160.0).to_u64(), (h / 144.0).to_u64()))
+}
+
+priv fn scale_for(p: Panel, width: f32, height: f32) -> u64 {
+    lcd_scale(if p.linked { (width - GAP) * 0.5 } else { width }, height, p.focus)
+}
+
+priv fn side(p: Panel, mut v: ui.View<Action>, w: f32, h: f32) {
+    v.col(if p.second { "player2" } else { "player1" }, ui.Box { w: .Fill }) { mut v =>
+        bezel(p, mut v, w, h)
+        gamepad(p, mut v)
+    }
+}
+
+priv fn focused_screen(p: Panel, mut v: ui.View<Action>, w: f32, h: f32) {
+    v.stack("focus", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("displays", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: GAP }) { mut v =>
+            lcd(p, mut v, w, h)
+            if p.linked { lcd(partner_panel(p), mut v, w, h) }
+        }
+        if !p.help {
+            v.on_click(.Focus)
+            v.describe_label("Restore controls")
+        }
+        if !p.help && (!p.notice.is_empty() || p.back || p.paused || p.turbo) {
+            v.col("status", ui.Box {
+                w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 12.0 },
+            }) { mut v =>
+                v.row("badge", ui.Box {
+                    w: .Hug, h: .Hug, pad: ui.Insets.xy(14.0, 7.0), style: fill(mut v, NAVY, 8.0),
+                }) { mut v =>
+                    let status = panel_status(p)
+                    label(mut v, "name", status, 12.0, ui.FACE_BOLD, 0xf7f6fa)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_panel(p: Panel, mut v: ui.View<Action>) {
+    let width = v.width()
+    let height = v.height()
+    let scale = scale_for(p, width, height).to_f32()
+    let w = scale * 160.0
+    let h = scale * 144.0
+    let bg: u32 = if p.focus { 0x14151a } else { SHELL }
+    v.col("shell", ui.Box { h: .Fill, style: fill(mut v, bg, 0.0), align: .Center, justify: .Center }) { mut v =>
+        v.key(.Char { ch: 102 }, ui.Mods { cmd: true, ctrl: true }, .Fullscreen)
+        if p.focus { focused_screen(p, mut v, w, h) }
+        else {
+            let one = std.num.max(w + 72.0, 552.0)
+            let body_width = if p.linked { one * 2.0 + GAP } else { one }
+            v.col("body", ui.Box { w: .Fill, max_w: body_width }) { mut v =>
+                header(p, mut v)
+                if p.linked {
+                    v.row("pair", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+                        side(p, mut v, w, h)
+                        side(partner_panel(p), mut v, w, h)
+                    }
+                } else {
+                    bezel(p, mut v, w, h)
+                    gamepad(p, mut v)
+                }
+                toolbar(p, mut v)
+            }
+        }
+    }
+}

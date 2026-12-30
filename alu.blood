@@ -1,0 +1,153 @@
+namespace bloodboy
+
+priv const FLAG_Z: u8 = 0x80
+priv const FLAG_N: u8 = 0x40
+priv const FLAG_H: u8 = 0x20
+priv const FLAG_C: u8 = 0x10
+
+// DMG register values at the entry point after the boot program.
+@derive(Copy, Eq, Show, bind.Pack)
+priv struct Cpu {
+    a: u8 = 1
+    f: u8 = 0xb0
+    b: u8 = 0
+    c: u8 = 0x13
+    d: u8 = 0
+    e: u8 = 0xd8
+    h: u8 = 1
+    l: u8 = 0x4d
+    pc: u16 = 0x100
+    sp: u16 = 0xfffe
+    ime: bool = false
+    enable_next: bool = false
+    halted: bool = false
+    halt_bug: bool = false
+    stopped: bool = false
+    prefetched: Option<u8> = .None
+    locked: bool = false
+}
+
+priv fn pair(hi: u8, lo: u8) -> u16 { (hi.to_u16() << 8) | lo.to_u16() }
+
+priv fn hl(c: Cpu) -> u16 { pair(c.h, c.l) }
+
+priv fn read_pair(c: Cpu, index: u8) -> u16 {
+    match index {
+        0 => pair(c.b, c.c)
+        1 => pair(c.d, c.e)
+        2 => hl(c)
+        _ => c.sp
+    }
+}
+
+priv fn write_pair(mut c: Cpu, index: u8, v: u16) {
+    let hi = (v >> 8).to_u8()
+    let lo = v.to_u8()
+    match index {
+        0 => { c.b = hi; c.c = lo }
+        1 => { c.d = hi; c.e = lo }
+        2 => { c.h = hi; c.l = lo }
+        _ => c.sp = v
+    }
+}
+
+priv fn condition(c: Cpu, index: u8) -> bool {
+    match index {
+        0 => c.f & FLAG_Z == 0
+        1 => c.f & FLAG_Z != 0
+        2 => c.f & FLAG_C == 0
+        3 => c.f & FLAG_C != 0
+        _ => true
+    }
+}
+
+priv fn flag(yes: bool, mask: u8) -> u8 { if yes { mask } else { 0 } }
+
+priv fn zero(v: u8) -> u8 { flag(v == 0, FLAG_Z) }
+
+priv fn carry(c: Cpu) -> u8 { (c.f >> 4) & 1 }
+
+@overflow(wrap)
+priv fn increment(mut c: Cpu, v: u8, decrement: bool) -> u8 {
+    let out = if decrement { v - 1 } else { v + 1 }
+    c.f = (c.f & FLAG_C) | zero(out) | flag(decrement, FLAG_N) | flag((v ^ out) & 0x10 != 0, FLAG_H)
+    out
+}
+
+// For subtraction C and H mean borrow. CP updates all four flags but preserves A.
+@overflow(wrap)
+priv fn alu(mut c: Cpu, op: u8, value: u8) {
+    let a = c.a
+    let cin: u8 = if op == 1 || op == 3 { carry(c) } else { 0 }
+    match op {
+        0 | 1 => {
+            let sum = a.to_u16() + value.to_u16() + cin.to_u16()
+            c.a = sum.to_u8()
+            c.f = zero(c.a) | flag(sum > 255, FLAG_C) | flag((a & 15) + (value & 15) + cin > 15, FLAG_H)
+        }
+        2 | 3 | 7 => {
+            let result = a - value - cin
+            c.f = FLAG_N | zero(result) | flag(a.to_u16() < value.to_u16() + cin.to_u16(), FLAG_C)
+                | flag((a & 15) < (value & 15) + cin, FLAG_H)
+            if op != 7 { c.a = result }
+        }
+        4 => { c.a &= value; c.f = zero(c.a) | FLAG_H }
+        5 => { c.a ^= value; c.f = zero(c.a) }
+        _ => { c.a |= value; c.f = zero(c.a) }
+    }
+}
+
+priv fn add_hl(mut c: Cpu, v: u16) {
+    let a = hl(c)
+    let sum = a.to_u32() + v.to_u32()
+    c.f = (c.f & FLAG_Z) | flag((a & 0xfff) + (v & 0xfff) > 0xfff, FLAG_H) | flag(sum > 65535, FLAG_C)
+    write_pair(mut c, 2, sum.to_u16())
+}
+
+// The ALU adds an unsigned low byte for flags, then sign-extends for the high byte.
+priv fn sp_offset(mut c: Cpu, displacement: u8) -> u16 {
+    let delta = displacement.to_u16()
+    c.f = flag((c.sp & 15) + (delta & 15) > 15, FLAG_H) | flag((c.sp & 255) + delta > 255, FLAG_C)
+    c.sp.wrapping_add(displacement.to_i8().to_u16())
+}
+
+@overflow(wrap)
+priv fn decimal_adjust(mut c: Cpu) {
+    let subtract = c.f & FLAG_N != 0
+    let adjust_high = c.f & FLAG_C != 0 || (!subtract && c.a > 0x99)
+    let adjust_low = c.f & FLAG_H != 0 || (!subtract && c.a & 15 > 9)
+    let delta = flag(adjust_high, 0x60) | flag(adjust_low, 6)
+    c.a = if subtract { c.a - delta } else { c.a + delta }
+    c.f = (c.f & FLAG_N) | flag(adjust_high, FLAG_C) | zero(c.a)
+}
+
+priv fn rotate(mut c: Cpu, op: u8, v: u8) -> u8 {
+    let out = match op {
+        0 => v.rotate_left(1)
+        1 => v.rotate_right(1)
+        2 => (v << 1) | carry(c)
+        3 => (v >> 1) | (carry(c) << 7)
+        4 => v << 1
+        5 => (v >> 1) | (v & 0x80)
+        6 => v.rotate_left(4)
+        _ => v >> 1
+    }
+    let bit = if op & 1 == 0 { v >> 7 } else { v & 1 }
+    c.f = zero(out) | flag(op != 6 && bit != 0, FLAG_C)
+    out
+}
+
+priv fn accumulator(mut c: Cpu, op: u8) {
+    match op {
+        4 => decimal_adjust(mut c)
+        5 => { c.a = ~c.a; c.f |= FLAG_N | FLAG_H }
+        6 => c.f = (c.f & FLAG_Z) | FLAG_C
+        7 => c.f = (c.f & FLAG_Z) | (~c.f & FLAG_C)
+        _ => {
+            let a = c.a
+            let result = rotate(mut c, op, a)
+            c.a = result
+            c.f &= ~FLAG_Z
+        }
+    }
+}

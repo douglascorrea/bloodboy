@@ -1,0 +1,35 @@
+namespace bloodboy
+
+test "all four audio channels mix independently to the selected stereo side at 48 kHz" {
+    for i in 0..4u64 {
+        let m = test_machine()?
+        write_bus(mut m.bus, 0xff26, 0)
+        write_bus(mut m.bus, 0xff26, 128)
+        write_bus(mut m.bus, 0xff24, 0x77)
+        let shift = i.to_u8()
+        write_bus(mut m.bus, 0xff25, 16u8 << shift)
+        let base = 0xff10u16 + i.to_u16() * 5
+        if i == 2 {
+            write_bus(mut m.bus, 0xff1a, 128)
+            write_bus(mut m.bus, 0xff1c, 0x20)
+            for n in 0xff30u64..0xff40 { write_bus(mut m.bus, n.to_u16(), 0xf0) }
+        } else { write_bus(mut m.bus, base + 2, 0xf0) }
+        write_bus(mut m.bus, base + 3, if i == 3 { 8 } else { 0xbc })
+        write_bus(mut m.bus, base + 4, 0x87)
+        assert read_bus(m.bus, 0xff26) & 15 == 1u8 << shift
+        let count: u64 = 4096
+        for _ in 0..count { tick_audio(mut m.bus.board.audio, m.bus.board.mem, 4, mut m.bus.samples) }
+        let expected = count * 4 * SAMPLE_RATE.to_u64() / CLOCK_HZ
+        assert m.bus.samples.len() == expected * 2
+        let negative = false
+        let positive = false
+        for n in 0..expected {
+            assert m.bus.samples[n * 2 + 1] == 0
+            if m.bus.samples[n * 2] < 0 { negative = true }
+            if m.bus.samples[n * 2] > 0 { positive = true }
+        }
+        assert positive && negative
+        write_bus(mut m.bus, 0xff26, 0)
+        assert read_bus(m.bus, 0xff26) == 0x70
+    }
+}

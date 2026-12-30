@@ -1,0 +1,118 @@
+namespace bloodboy
+
+@derive(Copy, bind.Pack)
+priv struct Sprite {
+    index: u8 = 0
+    x: u8 = 0
+    dy: u8 = 0
+}
+
+// OAM search takes two dots per entry. The first ten matches win, including
+// hidden entries. Fetch order follows X, drawing priority also uses OAM order.
+priv fn search_objects(mut v: Video, mem: [u8], dots: u16, dma: bool) {
+    if v.dot == dots {
+        v.count = 0
+        v.next_object = 0
+        v.object_tile = 255
+    }
+    let height: u16 = if mem[0xff40] & 4 == 0 { 8 } else { 16 }
+    let line = v.line.to_u16() + 16
+    for i in ((v.dot - dots) / 2).to_u64()..(v.dot / 2).to_u64() {
+        let o = 0xfe00u64 + i * 4
+        // A copy owns the bus, so the X and Y latches keep their last
+        // values. The scan continues even after all ten slots are full.
+        if !dma {
+            v.scan_y = mem[o]
+            v.scan_x = mem[o + 1]
+        }
+        if v.count == 10 { continue }
+        let top = v.scan_y.to_u16()
+        if line < top || line >= top + height { continue }
+        let x = v.scan_x
+        let slot = v.count.to_u64()
+        while slot != 0 && x < v.list[slot - 1].x {
+            v.list[slot] = v.list[slot - 1]
+            slot -= 1
+        }
+        v.list[slot] = Sprite { index: i.to_u8(), x, dy: (line - top).to_u8() }
+        v.count += 1
+    }
+}
+
+priv fn start_object(mut v: Video, mem: [u8], color: bool) -> bool {
+    let position = if v.fetcher.warmup > 0 { 8u16 - v.fetcher.warmup } else { v.x + 8 }
+    while v.next_object < v.count {
+        let x = v.list[v.next_object.to_u64()].x.to_u16()
+        if x > position { break }
+        v.next_object += 1
+        if mem[0xff40] & 2 == 0 && !color { continue }
+        // At X=0 the object fetch precedes the fine scroll discard.
+        let coord = if v.window { v.fetcher.pixel } else if x == 0 { 0u16 } else { x + mem[0xff43].to_u16() }
+        let column = (coord / 8).to_u8()
+        // One six-dot access per sprite. Only the first one in a tile
+        // needs to wait for that background fetch to reach the idle phase.
+        v.stall = 5
+        if v.object_tile != column {
+            if coord & 7 < 5 { v.stall += 5 - (coord & 7) }
+            // During the first clipped Color object fetch the background
+            // fetcher can fill the FIFO before the first pixel is emitted.
+            if color && v.object_tile == 255 && v.fetcher.priming && v.fetcher.warmup != 0 {
+                v.fetcher.advance = 3
+            }
+            v.object_tile = column
+        }
+        // An in-progress background fetch completes before the sprite
+        // takes the bus. Those bytes are already in the FIFO on resume.
+        if !color && v.fetcher.hold == 0 {
+            let dx = coord & 7
+            if dx < 6 { v.fetcher.advance = (6 - dx).to_u8() }
+        }
+        return true
+    }
+    false
+}
+
+priv fn object_address(sprite: Sprite, row: TileRow, large: bool, color: bool) -> u64 {
+    let tile = if large { row.number & 0xfe } else { row.number }
+    let mask: u8 = if large { 15 } else { 7 }
+    let y = if row.attr & 0x40 == 0 { sprite.dy & mask } else { mask - (sprite.dy & mask) }
+    let base: u64 = if color && row.attr & 8 != 0 { VRAM1 } else { 0x8000 }
+    base + tile.to_u64() * 16 + y.to_u64() * 2
+}
+
+priv fn fetch_object(mut v: Video, mem: [u8], color: bool, dma_pos: u16) {
+    let sprite = v.list[v.next_object.to_u64() - 1]
+    let source = 0xfe02u64 + sprite.index.to_u64() * 4
+    // During an overlapping OAM DMA the PPU sees the word currently on
+    // the OAM bus instead of the selected object's tile and attributes.
+    if dma_pos >= 1 && dma_pos <= 160 { source = 0xfe00 + ((dma_pos - 1) & 0xfe).to_u64() }
+    let row = TileRow { number: mem[source], attr: mem[source + 1] }
+    row.low = mem[object_address(sprite, row, mem[0xff40] & 4 != 0, color)]
+    v.object_row = row
+    v.object_ready = true
+}
+
+// The height signal is sampled separately for the two plane addresses.
+// A write to LCDC.2 between them can combine two different tile rows.
+priv fn draw_object(mut v: Video, mem: [u8], color: bool) {
+    v.object_ready = false
+    let sprite = v.list[v.next_object.to_u64() - 1]
+    let x = sprite.x.to_u64()
+    let row = v.object_row
+    let attr = row.attr
+    let lo = row.low
+    let hi = mem[object_address(sprite, row, mem[0xff40] & 4 != 0, color) + 1]
+    v.fetcher.last_high = hi
+    let priority = if !color || mem[0xff6c] & 1 != 0 { sprite.x } else { sprite.index }
+    let pal = if color { attr & 7 } else { (attr >> 4) & 1 }
+    for dx in 0..8u64 {
+        if x + dx < 8 || x + dx >= 168 { continue }
+        let screen_x = x + dx - 8
+        if priority >= v.priority[screen_x] { continue }
+        let bit = if attr & 0x20 == 0 { 7u8 - dx.to_u8() } else { dx.to_u8() }
+        let index = tile_pixel(lo, hi, bit)
+        if index == 0 { continue }
+        v.priority[screen_x] = priority
+        v.objects[screen_x] = (attr & 0x80) | (pal << 2) | index
+    }
+}

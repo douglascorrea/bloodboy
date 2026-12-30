@@ -1,0 +1,178 @@
+namespace bloodboy
+
+@derive(Copy, Eq, bind.Pack)
+priv struct Rtc {
+    seconds: u8 = 0
+    minutes: u8 = 0
+    hours: u8 = 0
+    days: u16 = 0
+    halted: bool = false
+    overflow: bool = false
+    timestamp: u64 = 0
+    phase: u64 = 0
+}
+
+// A carry is produced at 59 or 23. Out-of-range writes are possible:
+// those counters wrap at their bit width without producing a carry.
+priv fn advance_digit(mut digit: u8, ticks: u64, modulus: u64, capacity: u64) -> u64 {
+    let n = ticks
+    if digit.to_u64() >= modulus {
+        let left = capacity - digit.to_u64()
+        if n < left { digit += n.to_u8(); return 0 }
+        n -= left
+        digit = 0
+    }
+    let sum = digit.to_u64() + n % modulus
+    digit = (sum % modulus).to_u8()
+    n / modulus + sum / modulus
+}
+
+priv fn advance_seconds(mut rtc: Rtc, elapsed: u64) {
+    let minutes = advance_digit(mut rtc.seconds, elapsed, 60, 64)
+    let hours = advance_digit(mut rtc.minutes, minutes, 60, 64)
+    let days = advance_digit(mut rtc.hours, hours, 24, 32) + rtc.days.to_u64()
+    rtc.overflow = rtc.overflow || days >= 512
+    rtc.days = (days & 511).to_u16()
+}
+
+// Wall time covers the interval when the cartridge was not running.
+// Powered devices get a separate, speed-independent fractional clock.
+priv fn sync_rtc(mut rtc: Rtc, now: u64) {
+    let previous = rtc.timestamp
+    rtc.timestamp = now
+    if rtc.halted || previous == 0 || now <= previous { return }
+    advance_seconds(mut rtc, now - previous)
+}
+
+priv fn tick_rtc(mut rtc: Rtc, dots: u64) {
+    if rtc.halted { return }
+    rtc.phase += dots
+    if rtc.phase >= CLOCK_HZ {
+        advance_seconds(mut rtc, rtc.phase / CLOCK_HZ)
+        rtc.phase %= CLOCK_HZ
+    }
+}
+
+priv fn read_clock(r: Rtc, reg: u8) -> u8 {
+    match reg {
+        8 => r.seconds
+        9 => r.minutes
+        10 => r.hours
+        11 => r.days.to_u8()
+        12 => (r.days >> 8).to_u8() | flag(r.halted, 0x40) | flag(r.overflow, 0x80)
+        _ => 0xff
+    }
+}
+
+priv fn write_clock(mut r: Rtc, reg: u8, v: u8) {
+    match reg {
+        8 => { r.seconds = v & 63; r.phase = 0 }
+        9 => r.minutes = v & 63
+        10 => r.hours = v & 31
+        11 => r.days = (r.days & 256) | v.to_u16()
+        12 => {
+            r.days = (r.days & 255) | ((v.to_u16() & 1) << 8)
+            r.halted = v & 0x40 != 0
+            r.overflow = v & 0x80 != 0
+        }
+        _ => {}
+    }
+}
+
+@derive(bind.Pack)
+priv struct Mapper {
+    ram: Vec<u8>
+    enabled: bool = false
+    bank: u16 = 1
+    select: u8 = 0
+    advanced: bool = false
+    rtc: Rtc = Rtc {}
+    latch: u8 = 0xff
+    snapshot: Option<Rtc> = .None
+    dirty: bool = false
+    motor: bool = false
+}
+
+priv fn new_mapper(cart: Cartridge) -> Mapper {
+    Mapper { ram: Vec.filled(cart.ram_size, 0xff), enabled: cart.controller is .Plain }
+}
+
+priv fn read_rom(cart: Cartridge, m: Mapper, addr: u16) -> u8 {
+    let upper = addr >= 0x4000
+    let bank: u64 = if upper { m.bank.to_u64() } else { 0 }
+    if (upper || m.advanced) && (cart.controller is .Mbc1 || cart.controller is .Mbc1M) {
+        let shift: u64 = if cart.controller is .Mbc1M { 4 } else { 5 }
+        bank = (bank & ((1u64 << shift) - 1)) | (m.select.to_u64() << shift)
+    }
+    let index = (bank * 16384 + (addr & 0x3fff).to_u64()) % cart.rom.len()
+    cart.rom[index]
+}
+
+priv fn bank_register(cart: Cartridge, mut m: Mapper, addr: u16, v: u8) {
+    if cart.controller is .Plain { return }
+    if cart.controller is .Mbc2 {
+        if addr < 0x4000 {
+            if addr & 0x100 == 0 { m.enabled = v & 15 == 10 }
+            else { m.bank = std.num.max(1u16, v.to_u16() & 15) }
+        }
+        return
+    }
+    if addr < 0x2000 { m.enabled = v & 15 == 10; return }
+    match cart.controller {
+        .Mbc1 | .Mbc1M => {
+            if addr < 0x4000 { m.bank = std.num.max(1u16, v.to_u16() & 31) }
+            else if addr < 0x6000 { m.select = v & 3 }
+            else { m.advanced = v & 1 != 0 }
+        }
+        .Mbc3 | .Mbc30 => {
+            if addr < 0x4000 {
+                let mask: u16 = if cart.controller is .Mbc30 { 255 } else { 127 }
+                m.bank = std.num.max(1u16, v.to_u16() & mask)
+            } else if addr < 0x6000 { m.select = v }
+            else {
+                if m.latch == 0 && v == 1 && cart.timer { m.snapshot = .Some(m.rtc) }
+                m.latch = v
+            }
+        }
+        .Mbc5 => {
+            if addr < 0x3000 { m.bank = (m.bank & 256) | v.to_u16() }
+            else if addr < 0x4000 { m.bank = (m.bank & 255) | ((v.to_u16() & 1) << 8) }
+            else if addr < 0x6000 {
+                m.select = if cart.rumble { v & 7 } else { v & 15 }
+                m.motor = cart.rumble && v & 8 != 0
+            }
+        }
+        .Plain | .Mbc2 => {}
+    }
+}
+
+priv fn ram_index(cart: Cartridge, m: Mapper, addr: u16) -> Option<u64> {
+    if m.ram.is_empty() { return .None }
+    let bank = match cart.controller {
+        .Plain | .Mbc2 => 0u8
+        .Mbc1 | .Mbc1M => if m.advanced { m.select } else { 0u8 }
+        .Mbc3 if m.select > 3 => { return .None }
+        .Mbc30 if m.select > 7 => { return .None }
+        .Mbc3 | .Mbc30 | .Mbc5 => m.select
+    }
+    .Some((bank.to_u64() * 8192 + (addr & 8191).to_u64()) % m.ram.len())
+}
+
+priv fn read_ram(cart: Cartridge, m: Mapper, addr: u16) -> u8 {
+    if !m.enabled { return 0xff }
+    if cart.timer && m.select >= 8 { return read_clock(m.snapshot ?? m.rtc, m.select) }
+    let .Some(i) = ram_index(cart, m, addr) else { return 0xff }
+    if cart.controller is .Mbc2 { m.ram[i] | 0xf0 } else { m.ram[i] }
+}
+
+priv fn write_ram(cart: Cartridge, mut m: Mapper, addr: u16, value: u8) {
+    if !m.enabled { return }
+    if cart.timer && m.select >= 8 {
+        write_clock(mut m.rtc, m.select, value)
+        m.dirty = true
+        return
+    }
+    let .Some(i) = ram_index(cart, m, addr) else { return }
+    let v = if cart.controller is .Mbc2 { value & 15 } else { value }
+    if m.ram[i] != v { m.dirty = true; m.ram[i] = v }
+}

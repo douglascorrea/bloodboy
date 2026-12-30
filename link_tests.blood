@@ -1,0 +1,75 @@
+namespace bloodboy
+
+test "a link cable exchanges bytes bidirectionally at either clock rate and both ends receive an interrupt" (seed: u64, mut t: std.Tape) {
+    let a = test_machine()?
+    let b = test_machine()?
+    let byte_a = t.pick(256).to_u8()
+    let byte_b = t.pick(256).to_u8()
+    let fast = t.pick(2) != 0
+    a.bus.cart.color = true
+    b.bus.cart.color = true
+    a.bus.board.fast = t.pick(2) != 0
+    b.bus.board.fast = t.pick(2) != 0
+    write_bus(mut a.bus, 0xff01, byte_a)
+    write_bus(mut b.bus, 0xff01, byte_b)
+    write_bus(mut a.bus, 0xff02, if fast { 0x83 } else { 0x81 })
+    write_bus(mut b.bus, 0xff02, 0x80)
+    for _ in 0..400u64 {
+        linked_step(mut a, mut b)
+        linked_step(mut b, mut a)
+        if read_bus(a.bus, 0xff02) & 128 == 0 { break }
+    }
+    assert read_bus(a.bus, 0xff01) == byte_b
+    assert read_bus(b.bus, 0xff01) == byte_a
+    assert a.bus.board.mem[0xff0f] & 8 == 8 && b.bus.board.mem[0xff0f] & 8 == 8
+    assert read_bus(a.bus, 0xff02) & 128 == 0 && read_bus(b.bus, 0xff02) & 128 == 0
+    assert a.bus.serial.len() == 1 && b.bus.serial.len() == 1
+    assert a.bus.serial[0] == byte_a && b.bus.serial[0] == byte_b
+}
+
+test "paired states and rewind restore both sides atomically and leave single player slots alone" {
+    provide { std.sys.MemFs } {
+        let a = test_machine()?
+        let peer: Vec<Machine> = []
+        assert save_slot(a, peer, "pocket.gb", 1)
+        peer.push(test_machine()?)
+        a.cpu.a = 24
+        peer[0].cpu.b = 21
+        write_bus(mut a.bus, 0xff01, 77)
+        write_bus(mut peer[0].bus, 0xff01, 11)
+        write_bus(mut a.bus, 0xff02, 0x80)
+        write_bus(mut peer[0].bus, 0xff02, 0x81)
+        assert save_slot(a, peer, "pocket.gb", 1)
+        let bytes = checkpoint(a, peer)
+        let n = bytes.len() - 5
+        bytes[n] ^= 16
+        a.cpu.a = 48
+        peer[0].cpu.b = 42
+        assert !resume_checkpoint(mut a, mut peer, bytes)
+        assert a.cpu.a == 48 && peer[0].cpu.b == 42
+        assert load_slot(mut a, mut peer, "pocket.gb", 1)
+        assert a.cpu.a == 24 && peer[0].cpu.b == 21
+        let h = new_history()
+        remember(mut h, a, peer)
+        play_frame(mut a, mut peer, 2, 4)
+        assert a.deadline == peer[0].deadline && a.deadline == FRAME_DOTS
+        assert a.bus.board.mem[0xff01] == 11 && peer[0].bus.board.mem[0xff01] == 77
+        assert rewind(mut h, mut a, mut peer)
+        assert a.deadline == 0 && peer[0].deadline == 0
+        assert a.bus.board.mem[0xff01] == 77 && peer[0].bus.board.mem[0xff01] == 11
+        peer.clear()
+        assert load_slot(mut a, mut peer, "pocket.gb", 1)
+        assert a.cpu.a == 1
+    }
+}
+
+test "stereo link mix handles unequal buffers, STOP silence and full-scale inputs" {
+    let samples: Vec<i16> = []
+    mix_link(mut samples, [120, -250])
+    assert samples.len() == 2 && samples[0] == 60 && samples[1] == -125
+    samples[0] = 32767
+    samples[1] = -32768
+    samples.push(420)
+    mix_link(mut samples, [32767, -32768])
+    assert samples[0] == 32767 && samples[1] == -32768 && samples[2] == 210
+}

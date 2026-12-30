@@ -1,0 +1,373 @@
+namespace bloodboy
+
+priv const WIDTH: u64 = 160
+priv const HEIGHT: u64 = 144
+priv const FRAME_BYTES: u64 = WIDTH * HEIGHT * 2
+priv const FRAME_DOTS: u64 = 70224
+priv const CLOCK_HZ: u64 = 4194304
+priv const VRAM1: u64 = 0x10000
+priv const BG_PALETTE: u64 = 0x18000
+priv const OBJ_PALETTE: u64 = 0x18040
+priv const MEMORY_SIZE: u64 = 0x18080
+
+// One 16-bit value per pixel. DMG stores a shade number, CGB stores BGR555.
+// Only the completed frame is presented, even when the LCD has been restarted.
+@derive(bind.Pack)
+priv struct Video {
+    pixels: Vec<u8>
+    screen: Vec<u8>
+    objects: Vec<u8>
+    priority: Vec<u8>
+    list: Vec<Sprite>
+    scan_x: u8 = 0
+    scan_y: u8 = 0
+    count: u8 = 0
+    next_object: u8 = 0
+    object_tile: u8 = 255
+    object_row: TileRow = TileRow {}
+    object_ready: bool = false
+    fetcher: Fetcher
+    line: u8 = 0
+    dot: u16 = 0
+    mode: u8 = 2
+    starting: bool = false
+    handoff: bool = false
+    x: u16 = 0
+    stall: u16 = 0
+    first_line: bool = false
+    align_next: bool = false
+    fast_start: bool = false
+    window_line: u8 = 0
+    window_y: bool = false
+    window: bool = false
+    window_start: u16 = 0
+    window_end: bool = false
+    next_window: bool = false
+    first_wx: u8 = 0
+    stat_line: bool = false
+    frames: u64 = 0
+}
+
+priv fn new_video() -> Video {
+    Video {
+        pixels: Vec.filled(FRAME_BYTES, 0), screen: Vec.filled(FRAME_BYTES, 0),
+        objects: Vec.filled(WIDTH, 0), priority: Vec.filled(WIDTH, 255),
+        list: Vec.filled(10, Sprite {}),
+        fetcher: Fetcher { rows: Vec.filled(3, TileRow {}) },
+    }
+}
+
+// A double-speed read can observe the half-cycle before the next
+// machine-cycle boundary. This affects the low mode bits of STAT.
+priv fn fast_mode(v: Video) -> u8 {
+    if v.dot >= 454 {
+        return if v.line < 143 || v.line == 153 { 2 } else { 1 }
+    }
+    if v.line == 153 && v.dot >= 452 { return 1 }
+    if v.mode == 2 && v.dot >= 78 { return 3 }
+    v.mode
+}
+
+// The interrupt pin can be sampled a couple of dots before the IF read
+// latch changes. A pending object or window fetch still owns these dots.
+priv fn ending_transfer(v: Video, mem: [u8], color: bool, fast: bool) -> bool {
+    if v.mode != 3 || v.x < (if fast { 159u16 } else { 158u16 }) { return false }
+    if v.stall != 0 || v.fetcher.warmup != 0 { return false }
+    let lcd = mem[0xff40]
+    if (color || lcd & 2 != 0) && v.next_object < v.count
+        && v.list[v.next_object.to_u64()].x < 168 { return false }
+    if v.window { return !v.window_end && lcd & 0x20 != 0 }
+    let wx = mem[0xff4b].to_u16()
+    if v.window_y && lcd & 0x20 != 0 && wx >= v.x + (if color { 7u16 } else { 6u16 })
+        && wx <= (if color { 166u16 } else { 165u16 }) { return false }
+    true
+}
+
+priv fn lcd_interrupt_edge(s: Board, color: bool, halted: bool) -> bool {
+    let v = s.video
+    if s.mem[0xff40] & 128 == 0 { return false }
+    let mask = s.mem[0xffff]
+    let at = v.dot + (if s.fast { 2u16 } else { 4u16 })
+    let wrap = at >= 456
+    if wrap && v.line == 143 && mask & 1 != 0 { return true }
+    if mask & 2 == 0 || v.stat_line { return false }
+    let stat = s.mem[0xff41]
+    if v.line == 143 && (wrap || (s.fast && at >= 454)) && stat & 0x10 != 0 { return true }
+    if !halted {
+        let oam = (v.dot < 452 && at >= 452 && v.line <= 143) || (wrap && v.line == 153)
+        if oam && stat & 0x20 != 0 { return true }
+        if stat & 8 != 0 && ending_transfer(v, s.mem, color, s.fast) { return true }
+    }
+    let latch = if v.line == 153 { v.dot < 8 && at >= 8 } else { wrap }
+    latch && stat & 0x40 != 0 && s.mem[0xff44] == s.mem[0xff45]
+}
+
+priv fn update_stat(mut v: Video, mut mem: Vec<u8>) {
+    if mem[0xff40] & 0x80 == 0 {
+        mem[0xff41] = 0x80 | (mem[0xff41] & 0x7c)
+        return
+    }
+    // LY advances before the mode bits. The comparator is inactive
+    // during that interval. Mode 2 also pulses at the start of VBlank.
+    let early = v.dot >= 452 && v.line != 153
+    let match_ly = !early && !(v.line == 153 && v.dot == 4) && mem[0xff44] == mem[0xff45]
+    let control = mem[0xff41] & 0x78
+    mem[0xff41] = 0x80 | control | flag(match_ly, 4) | v.mode
+    let oam = (v.dot >= 452 && v.line <= 143) || (v.line == 0 && v.dot == 0 && v.mode == 2)
+    // The mode bits briefly read zero on line 153 without a new HBlank.
+    let hblank = v.line < HEIGHT && ((v.mode == 0 && !v.starting) || (v.mode == 3 && v.x == WIDTH))
+    let active = (match_ly && control & 0x40 != 0) || (oam && control & 0x20 != 0)
+        || (v.mode == 1 && control & 0x10 != 0) || (hblank && control & 8 != 0)
+    if active && !v.stat_line { mem[0xff0f] |= 2 }
+    v.stat_line = active
+}
+
+priv fn lcd_control(mut v: Video, mut mem: Vec<u8>, value: u8, color: bool) {
+    let changed = mem[0xff40] ^ value
+    mem[0xff40] = value
+    if color && v.mode == 3 && changed & 0x10 != 0 {
+        v.fetcher.edge = if value & 0x10 == 0 { 1 } else { 2 }
+    }
+    if changed & 0x80 == 0 { return }
+    mem[0xff44] = 0
+    v.dot = 0
+    v.line = 0
+    v.x = 0
+    v.stall = 0
+    v.object_ready = false
+    v.window_line = 0
+    v.window_y = false
+    v.next_window = false
+    v.window = false
+    v.mode = 0
+    v.handoff = false
+    v.starting = value & 0x80 != 0
+    v.first_line = v.starting
+    v.align_next = false
+    if value & 0x80 == 0 {
+        v.stat_line = mem[0xff41] & 0x44 == 0x44
+        let blank: u8 = if color { 0xff } else { 0 }
+        for i in 0..FRAME_BYTES { v.screen[i] = blank }
+    } else {
+        v.window_y = mem[0xff4a] == 0
+    }
+    update_stat(mut v, mut mem)
+}
+
+priv fn tile_pixel(lo: u8, hi: u8, bit: u8) -> u8 {
+    ((lo >> bit) & 1) | (((hi >> bit) & 1) << 1)
+}
+
+priv fn mix_pixel(mem: [u8], lcd: u8, bg: u8, obj: u8, color: bool) -> u16 {
+    let sprite = lcd & 2 != 0 && obj & 3 != 0
+        && (bg & 3 == 0 || (obj | bg) & 0x80 == 0 || (color && lcd & 1 == 0))
+    let index = if sprite { obj } else { bg }
+    if color {
+        let base: u64 = if sprite { OBJ_PALETTE } else { BG_PALETTE }
+        let i = base + (index.to_u64() & 31) * 2
+        return pair(mem[i + 1] & 0x7f, mem[i])
+    }
+    if !sprite && lcd & 1 == 0 { return 0 }
+    let pal = if sprite { mem[0xff48 + ((index >> 2) & 1).to_u64()] } else { mem[0xff47] }
+    ((pal >> ((index & 3) * 2)) & 3).to_u16()
+}
+
+priv fn render_dot(mut v: Video, mem: [u8], color: bool, dma_pos: u16) {
+    if v.stall >= 5 && !color && mem[0xff40] & 2 == 0 { v.stall = 0 }
+    if v.stall > 0 {
+        if v.fetcher.advance != 0 { fetch_dot(mut v, mem, color) }
+        if v.stall == 2 { fetch_object(mut v, mem, color, dma_pos) }
+        v.fetcher.edge = 0
+        v.stall -= 1
+        return
+    }
+    if v.object_ready { draw_object(mut v, mem, color) }
+    let lcd = mem[0xff40]
+    if v.window && lcd & 0x20 == 0 && v.fetcher.ticks & 7 == 7 { v.window_end = true }
+    if v.fetcher.warmup != 0 {
+        // The eight positions preceding X=0 still participate in OAM
+        // matching. A clipped sprite can fetch both planes before X=0.
+        if v.fetcher.priming && v.fetcher.warmup <= 8 && start_object(mut v, mem, color) {
+            if v.fetcher.advance != 0 { fetch_dot(mut v, mem, color) }
+            return
+        }
+        fetch_dot(mut v, mem, color)
+        return
+    }
+    if v.window && v.window_end && v.fetcher.pixel & 7 == 0 {
+        v.window = false
+        v.window_line = v.window_line.wrapping_add(1)
+        start_fetch(mut v.fetcher, v.x & 0xf8, 6)
+        fetch_dot(mut v, mem, color)
+        return
+    }
+    let wx = mem[0xff4b].to_u16()
+    if v.x == 0 {
+        if v.first_wx < 6 { wx = v.first_wx.to_u16() }
+        else if wx < 6 && v.first_wx == 6 { wx = 255 }
+    }
+    // A DMG match on the final pixel misses this line and carries
+    // the window start into the following scanline.
+    if !color && wx == 166 && v.x == 159 && v.window_y && lcd & 0x20 != 0 {
+        v.next_window = true
+        wx = 255
+    }
+    // LCDC.0 blanks DMG output but the window can still restart the fetcher.
+    if !v.window && v.window_y && lcd & 0x20 != 0
+        && (v.x + 7 == wx || (v.x == 0 && wx < 7) || (!color && v.x > 0 && v.x + 6 == wx)) {
+        v.window = true
+        v.window_end = false
+        v.window_start = v.x
+        let skip: u16 = if wx < 7 { 7u16 - wx } else { 0 }
+        start_fetch(mut v.fetcher, 0, 6)
+        for _ in 0..skip.to_u64() { fetch_dot(mut v, mem, color) }
+        v.fetcher.pixel = skip
+        v.fetcher.warmup = if wx == 0 && mem[0xff43] & 7 != 0 { 7 } else { 6 }
+        fetch_dot(mut v, mem, color)
+        return
+    }
+    let x = v.x.to_u64()
+    if start_object(mut v, mem, color) {
+        if v.fetcher.advance != 0 { fetch_dot(mut v, mem, color) }
+        return
+    }
+    // A second WX match at a window fetch boundary inserts a blank pixel.
+    let insert = !color && v.window_y && v.x + 7 == wx && v.fetcher.pixel & 7 == 0
+        && ((v.window && v.x != v.window_start) || (!v.window && lcd & 0x20 == 0))
+    let bg: u8 = 0
+    if !insert {
+        fetch_dot(mut v, mem, color)
+        if color || lcd & 1 != 0 { bg = next_pixel(v.fetcher) }
+        v.fetcher.pixel += 1
+    }
+    let shade = mix_pixel(mem, lcd, bg, v.objects[x], color)
+    let offset = (v.line.to_u64() * WIDTH + x) * 2
+    v.pixels[offset] = shade.to_u8()
+    v.pixels[offset + 1] = (shade >> 8).to_u8()
+    v.x += 1
+}
+
+@derive(Copy)
+priv struct PixelWrite { addr: u64 = 0, value: u8 = 0 }
+
+// In the DMG, palette writes overlap the last three dots of a bus cycle.
+// The first of those dots sees old and new palette bits wired together.
+priv fn apply_pixel_write(v: Video, mut mem: Vec<u8>, io: PixelWrite, dot: u64) {
+    match io.addr {
+        0xff47 | 0xff48 | 0xff49 => {
+            if dot == 1 { mem[io.addr] |= io.value }
+            if dot == 2 { mem[io.addr] = io.value }
+        }
+        0xff40 if io.value & 0x80 != 0 => {
+            if dot == 1 {
+                let mask: u8 = if v.stall >= 5 || v.x == 0 { 3 } else { 0 }
+                if !v.window && io.value & 0x20 == 0 { mask |= 0x20 }
+                mem[io.addr] = (mem[io.addr] & ~mask) | (io.value & mask)
+            }
+            if dot == 2 { mem[io.addr] = io.value }
+        }
+        0xff42 | 0xff43 if dot == 2 => mem[io.addr] = io.value
+        0xff4b if dot == 3 => mem[io.addr] = io.value
+        _ => {}
+    }
+}
+
+priv fn latch_scroll(mut v: Video, mem: [u8], io: PixelWrite) {
+    v.first_wx = if io.addr == 0xff4b { io.value } else { mem[0xff4b] }
+    let fine = ((if io.addr == 0xff43 { io.value } else { mem[0xff43] }) & 7).to_u16()
+    v.fetcher.pixel = fine
+    v.fetcher.warmup += fine
+}
+
+// Mode transitions with externally visible effects are aligned to the bus
+// cycle. Inside mode 3 each emitted dot samples the scroll and DMG palettes.
+priv fn tick_video(mut v: Video, mut mem: Vec<u8>, dots: u16, color: bool, dma_pos: u16, io: PixelWrite) -> bool {
+    if mem[0xff40] & 0x80 == 0 { return false }
+    // The LCD lags one dot on entry to double speed. Split a bus
+    // cycle that straddles a mode boundary, at either CPU speed.
+    let span = dots
+    if v.align_next { v.align_next = false; span -= 1 }
+    let part = 4u16 - (v.dot & 3)
+    if span > part {
+        let first = video_cycle(mut v, mut mem, part, color, dma_pos, io)
+        let second = video_cycle(mut v, mut mem, span - part, color, dma_pos, io)
+        return first || second
+    }
+    video_cycle(mut v, mut mem, span, color, dma_pos, io)
+}
+
+priv fn video_cycle(mut v: Video, mut mem: Vec<u8>, dots: u16, color: bool, dma_pos: u16, io: PixelWrite) -> bool {
+    v.dot += dots
+    // Repeated window restarts must never extend the physical scanline.
+    if v.dot >= 456 && v.mode == 3 { v.mode = 0; v.stall = 0; v.object_ready = false }
+    if (v.mode == 2 || v.starting) && v.dot <= 80 {
+        search_objects(mut v, mem, dots, dma_pos <= 160)
+    }
+    if v.mode == 3 {
+        for dot in 0..dots.to_u64() {
+            if io.addr != 0 { apply_pixel_write(v, mut mem, io, dot) }
+            if v.x < WIDTH {
+                render_dot(mut v, mem, color, dma_pos)
+            } else {
+                // The last pixel is visible one dot before mode 0.
+                v.mode = 0
+                if v.window { v.window_line = v.window_line.wrapping_add(1) }
+                update_stat(mut v, mut mem)
+                return true
+            }
+        }
+        if v.x == WIDTH { update_stat(mut v, mut mem) }
+    } else if (v.mode == 2 || v.starting) && v.dot >= 80 {
+        v.starting = false
+        v.mode = 3
+        v.x = 0
+        v.stall = 0
+        start_fetch(mut v.fetcher, 0, 12)
+        // The dummy tile fetch overlaps the end of OAM search. Starting
+        // the LCD shortens this overlap by two dots.
+        v.fetcher.ticks = if v.first_line { 2 } else { 4 }
+        if v.fast_start { v.fetcher.ticks -= 1 }
+        v.fetcher.warmup -= v.fetcher.ticks
+        latch_scroll(mut v, mem, io)
+        v.window = v.next_window && mem[0xff40] & 0x20 != 0
+        if v.window { v.window_start = 0; v.window_end = false }
+        v.next_window = false
+        for i in 0..WIDTH {
+            v.objects[i] = 0
+            v.priority[i] = 255
+        }
+        update_stat(mut v, mut mem)
+    } else if v.dot >= 456 {
+        v.dot -= 456
+        v.first_line = false
+        v.line += 1
+        if v.line == 154 {
+            v.line = 0
+            v.window_line = 0
+            v.window_y = false
+        }
+        mem[0xff44] = v.line
+        if v.line < HEIGHT {
+            v.mode = 2
+            if v.line == mem[0xff4a] { v.window_y = true }
+        } else if v.line == HEIGHT {
+            v.mode = 1
+            v.next_window = false
+            v.frames = v.frames.wrapping_add(1)
+            if v.handoff { splash(mut v.screen, BOOT_FRAMES) }
+            else { std.mem.swap(mut v.pixels, mut v.screen) }
+            mem[0xff0f] |= 1
+        }
+        update_stat(mut v, mut mem)
+    } else if v.dot == 452 {
+        if v.line == 153 { v.mode = 0 }
+        else { mem[0xff44] = v.line + 1 }
+        update_stat(mut v, mut mem)
+    } else if v.line == 144 && v.dot == 4 {
+        update_stat(mut v, mut mem)
+    } else if v.line == 153 && (v.dot == 4 || v.dot == 8) {
+        mem[0xff44] = 0
+        update_stat(mut v, mut mem)
+    }
+    false
+}

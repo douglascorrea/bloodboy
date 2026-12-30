@@ -1,0 +1,84 @@
+namespace bloodboy
+
+// During a CPU instruction the internal serial clock can generate more
+// than one edge (notably in CGB fast mode). Collect the shifted bits and
+// deliver them to the other serial port before it next executes.
+@derive(Copy)
+priv struct Wire {
+    incoming: u8 = 0xff
+    outgoing: u8 = 0
+    edges: u8 = 0
+}
+
+priv fn shift_serial(mut s: Board, mut log: Vec<u8>, bit: u8) {
+    let data = s.mem[0xff01]
+    s.serial_byte = (s.serial_byte << 1) | (data >> 7)
+    s.mem[0xff01] = (data << 1) | bit
+    s.serial_bits += 1
+    if s.serial_bits == 8 {
+        if log.len() < 16384 { log.push(s.serial_byte) }
+        s.mem[0xff02] &= 0x7f
+        s.mem[0xff0f] |= 8
+        s.serial_bits = 0
+    }
+}
+
+priv fn tick_serial(mut bus: Bus) {
+    // The serial clock runs even with SC clear. Starting a transfer
+    // joins the current phase rather than resetting the divider.
+    let phase = (bus.board.serial_timer + 4) & 511
+    bus.board.serial_timer = phase
+    let control = bus.board.mem[0xff02]
+    if control & 0x81 != 0x81 { return }
+    let period: u16 = if control & 2 == 0 { 512 } else { 16 }
+    if phase & (period - 1) != 0 { return }
+    bus.wire.outgoing = (bus.wire.outgoing << 1) | (bus.board.mem[0xff01] >> 7)
+    bus.wire.edges = bus.wire.edges.wrapping_add(1)
+    let bit = bus.wire.incoming >> 7
+    bus.wire.incoming = (bus.wire.incoming << 1) | 1
+    shift_serial(mut bus.board, mut bus.serial, bit)
+}
+
+priv fn linked_step(mut local: Machine, mut remote: Machine) {
+    let external = remote.bus.board.mem[0xff02] & 0x81 == 0x80
+    local.bus.wire = Wire { incoming: if external { remote.bus.board.mem[0xff01] } else { 0xff } }
+    run_step(mut local)
+    if !external { return }
+    let edges = local.bus.wire.edges
+    let bits = local.bus.wire.outgoing
+    for i in 0..edges.to_u64() {
+        if remote.bus.board.mem[0xff02] & 0x80 == 0 { break }
+        let bit = (bits >> (edges - 1 - i.to_u8())) & 1
+        shift_serial(mut remote.bus.board, mut remote.bus.serial, bit)
+    }
+}
+
+priv fn linked_frame(mut a: Machine, mut b: Machine) {
+    a.bus.samples.clear()
+    b.bus.samples.clear()
+    a.deadline += FRAME_DOTS
+    b.deadline += FRAME_DOTS
+    // Compare LCD dots, which remain a common timebase at both CPU speeds.
+    while a.bus.board.dots < a.deadline || b.bus.board.dots < b.deadline {
+        if b.bus.board.dots >= b.deadline || (a.bus.board.dots < a.deadline && a.bus.board.dots <= b.bus.board.dots) {
+            linked_step(mut a, mut b)
+        } else { linked_step(mut b, mut a) }
+    }
+}
+
+priv fn play_frame(mut m: Machine, mut peer: Vec<Machine>, keys: u8, partner: u8) {
+    set_keys(mut m, keys)
+    if peer.is_empty() { frame(mut m); return }
+    set_keys(mut peer[0], partner)
+    linked_frame(mut m, mut peer[0])
+}
+
+// The two sample buffers can differ slightly at an instruction boundary.
+// A machine in STOP may also have produced no samples at all.
+priv fn mix_link(mut primary: Vec<i16>, other: [i16]) {
+    while primary.len() < other.len() { primary.push(0) }
+    for i in 0..primary.len() {
+        let b = if i < other.len() { other[i].to_i32() } else { 0 }
+        primary[i] = ((primary[i].to_i32() + b) / 2).to_i16()
+    }
+}

@@ -1,0 +1,38 @@
+namespace bloodboy
+
+// On a DMG the 16-bit incrementer drives the address bus, even during
+// internal cycles. While scanning objects, a conflicting FE** address
+// corrupts the row the PPU is fetching, independent of the CPU's data.
+@derive(Copy)
+priv enum OamAccess { Read, ReadIncrement, Write }
+
+priv fn oam_conflict(mut bus: Bus, addr: u16, access: OamAccess) {
+    if addr >> 8 != 0xfe || bus.cart.color || bus.board.video.mode != 2 { return }
+    let row = bus.board.video.dot.to_u64() / 4 + 1
+    if row >= 20 { return }
+    corrupt_row(mut bus.board.mem, 0xfe00 + row * 8, access)
+}
+
+priv fn corrupt_row(mut mem: Vec<u8>, row: u64, access: OamAccess) {
+    if access is .ReadIncrement && row >= 0xfe20 && row < 0xfe98 {
+        for i in row..(row + 2) {
+            let a = mem[i - 16]
+            let b = mem[i - 8]
+            let c = mem[i]
+            let d = mem[i - 4]
+            mem[i - 8] = (b & (a | c | d)) | (a & c & d)
+        }
+        for i in row..(row + 8) {
+            let byte = mem[i - 8]
+            mem[i] = byte
+            mem[i - 16] = byte
+        }
+    }
+    for i in row..(row + 2) {
+        let a = mem[i]
+        let b = mem[i - 8]
+        let c = mem[i - 4]
+        mem[i] = if access is .Write { ((a ^ c) & (b ^ c)) ^ c } else { b | (a & c) }
+    }
+    for i in (row + 2)..(row + 8) { mem[i] = mem[i - 8] }
+}

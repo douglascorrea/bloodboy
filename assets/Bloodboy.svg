@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="shell" x2=".2" y2="1">
+      <stop stop-color="#fffdf4"/>
+      <stop offset="1" stop-color="#dbd8cf"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".5" y2="1">
+      <stop stop-color="#c0ce88"/>
+      <stop offset=".42" stop-color="#e0edac"/>
+      <stop offset="1" stop-color="#c7d991"/>
+    </linearGradient>
+    <linearGradient id="key" x2=".25" y2="1">
+      <stop stop-color="#e03e67"/>
+      <stop offset="1" stop-color="#aa123e"/>
+    </linearGradient>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="12" stdDeviation="10" flood-color="#24202e" flood-opacity=".28"/>
+    </filter>
+    <path id="pad" d="M245 632h97v85h85v97h-85v85h-97v-85h-85v-97h85Z" stroke-width="20" stroke-linejoin="round"/>
+    <path id="drop" d="M491 247h42v42h42v42h42v42h42v84h-42v42h-42v21H449v-21h-42v-42h-42v-84h42v-42h42v-42h42Z"/>
+  </defs>
+  <rect x="82" y="93" width="860" height="850" rx="185" fill="#aeaaa1" filter="url(#shadow)"/>
+  <rect x="82" y="77" width="860" height="850" rx="185" fill="url(#shell)"/>
+  <path d="M135 272Q135 137 270 137H754Q889 137 889 272V444Q889 596 736 596H205Q135 596 135 526Z" fill="#454653"/>
+  <path d="M235 182H789" stroke="#ce567b" stroke-width="10" stroke-linecap="round"/>
+  <rect x="220" y="207" width="584" height="355" rx="26" fill="#242634"/>
+  <rect x="237" y="224" width="550" height="321" rx="10" fill="url(#glass)"/>
+  <use href="#drop" fill="#84985f" transform="translate(0 7)"/>
+  <use href="#drop" fill="#1b352f"/>
+  <path d="M449 373v42h-42v42h42v-42h42v-42Z" fill="#d7e99f"/>
+  <circle cx="177" cy="379" r="15" fill="#ff5974"/>
+  <g transform="translate(51 93) scale(.84)" filter="url(#shadow)">
+    <use href="#pad" fill="#171820" stroke="#171820" transform="translate(0 13)"/>
+    <use href="#pad" fill="#373844" stroke="#373844"/>
+    <circle cx="294" cy="765" r="33" fill="#262631"/>
+  </g>
+  <g filter="url(#shadow)">
+    <g fill="#83102f">
+      <circle cx="613" cy="800" r="81"/>
+      <circle cx="790" cy="730" r="81"/>
+    </g>
+    <g fill="url(#key)" stroke="#aa2046" stroke-width="4">
+      <circle cx="613" cy="786" r="80"/>
+      <circle cx="790" cy="716" r="80"/>
+    </g>
+  </g>
+</svg>

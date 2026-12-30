@@ -1,0 +1,301 @@
+namespace bloodboy
+
+// One method call per machine cycle, including internal cycles that touch no memory.
+// The same executor drives the motherboard and a flat trace bus in instruction tests.
+priv trait CpuBus {
+    fn read_cycle(mut bus: Self, addr: u16) -> u8
+    fn read_increment(mut bus: Self, addr: u16) -> u8 { bus.read_cycle(addr) }
+    fn write_cycle(mut bus: Self, addr: u16, value: u8)
+    fn idle(mut bus: Self)
+    fn idle_increment(mut bus: Self, addr: u16) { bus.idle() }
+    fn pending(bus: Self) -> u8
+    fn interrupt_edge(bus: Self, halted: bool) -> bool { bus.pending() != 0 }
+    fn acknowledge(mut bus: Self, mask: u8)
+    fn speed_armed(bus: Self) -> bool { false }
+    fn stop_clock(mut bus: Self) -> bool
+}
+
+@overflow(wrap)
+priv fn fetch<B: CpuBus>(mut c: Cpu, mut bus: B) -> u8 {
+    let v = bus.read_increment(c.pc)
+    c.pc += 1
+    v
+}
+
+priv fn fetch_word<B: CpuBus>(mut c: Cpu, mut bus: B) -> u16 {
+    let lo = fetch(mut c, mut bus)
+    let hi = fetch(mut c, mut bus)
+    pair(hi, lo)
+}
+
+priv fn read_reg<B: CpuBus>(c: Cpu, mut bus: B, reg: u8) -> u8 {
+    match reg {
+        0 => c.b
+        1 => c.c
+        2 => c.d
+        3 => c.e
+        4 => c.h
+        5 => c.l
+        6 => bus.read_cycle(hl(c))
+        _ => c.a
+    }
+}
+
+priv fn write_reg<B: CpuBus>(mut c: Cpu, mut bus: B, reg: u8, v: u8) {
+    match reg {
+        0 => c.b = v
+        1 => c.c = v
+        2 => c.d = v
+        3 => c.e = v
+        4 => c.h = v
+        5 => c.l = v
+        6 => bus.write_cycle(hl(c), v)
+        _ => c.a = v
+    }
+}
+
+@overflow(wrap)
+priv fn indirect(mut c: Cpu, index: u8) -> u16 {
+    if index < 2 { return read_pair(c, index) }
+    let addr = hl(c)
+    write_pair(mut c, 2, if index == 2 { addr + 1 } else { addr - 1 })
+    addr
+}
+
+@overflow(wrap)
+priv fn push_word<B: CpuBus>(mut c: Cpu, mut bus: B, v: u16) {
+    bus.idle_increment(c.sp)
+    c.sp -= 1
+    bus.write_cycle(c.sp, (v >> 8).to_u8())
+    c.sp -= 1
+    bus.write_cycle(c.sp, v.to_u8())
+}
+
+@overflow(wrap)
+priv fn pop_word<B: CpuBus>(mut c: Cpu, mut bus: B) -> u16 {
+    let lo = bus.read_increment(c.sp)
+    c.sp += 1
+    let hi = bus.read_cycle(c.sp)
+    c.sp += 1
+    pair(hi, lo)
+}
+
+priv fn call_to<B: CpuBus>(mut c: Cpu, mut bus: B, target: u16) {
+    let ret = c.pc
+    push_word(mut c, mut bus, ret)
+    c.pc = target
+}
+
+priv fn return_from<B: CpuBus>(mut c: Cpu, mut bus: B) {
+    let addr = pop_word(mut c, mut bus)
+    bus.idle()
+    c.pc = addr
+}
+
+@overflow(wrap)
+priv fn execute<B: CpuBus>(mut c: Cpu, mut bus: B, inst: Instruction) {
+    match inst {
+        .Nop => {}
+        .Lock | .Prefix => c.locked = true
+        .Stop => {
+            if bus.speed_armed() {
+                // Color latches the padding opcode before switching clocks.
+                c.prefetched = .Some(bus.read_increment(c.pc))
+            } else { c.pc += 1 }
+            c.stopped = bus.stop_clock()
+        }
+        .Halt => {
+            if !c.ime && bus.interrupt_edge(false) { c.halt_bug = true }
+            else { c.halted = true }
+        }
+        .Di => { c.ime = false; c.enable_next = false }
+        .Ei => c.enable_next = true
+        .Reti => { return_from(mut c, mut bus); c.ime = true }
+        .StoreSp => {
+            let addr = fetch_word(mut c, mut bus)
+            bus.write_cycle(addr, c.sp.to_u8())
+            bus.write_cycle(addr + 1, (c.sp >> 8).to_u8())
+        }
+        .AddSp | .OffsetSp => {
+            let v = fetch(mut c, mut bus)
+            let result = sp_offset(mut c, v)
+            bus.idle()
+            if inst is .AddSp { bus.idle(); c.sp = result }
+            else { write_pair(mut c, 2, result) }
+        }
+        .SetSp => { bus.idle(); c.sp = hl(c) }
+        .JumpHl => c.pc = hl(c)
+        .Relative { cond } => {
+            let displacement = fetch(mut c, mut bus)
+            if condition(c, cond) {
+                bus.idle()
+                c.pc += displacement.to_i8().to_u16()
+            }
+        }
+        .Jump { cond } => {
+            let addr = fetch_word(mut c, mut bus)
+            if condition(c, cond) { bus.idle(); c.pc = addr }
+        }
+        .Call { cond } => {
+            let addr = fetch_word(mut c, mut bus)
+            if condition(c, cond) { call_to(mut c, mut bus, addr) }
+        }
+        .Return { cond } => {
+            if cond != 4 { bus.idle() }
+            if condition(c, cond) { return_from(mut c, mut bus) }
+        }
+        .Restart { vector } => call_to(mut c, mut bus, vector.to_u16())
+        .Push { pair: index } => {
+            let value = if index == 3 { pair(c.a, c.f) } else { read_pair(c, index) }
+            push_word(mut c, mut bus, value)
+        }
+        .Pop { pair: index } => {
+            let v = pop_word(mut c, mut bus)
+            if index == 3 { c.a = (v >> 8).to_u8(); c.f = v.to_u8() & 0xf0 }
+            else { write_pair(mut c, index, v) }
+        }
+        .LoadPair { pair: index } => {
+            let v = fetch_word(mut c, mut bus)
+            write_pair(mut c, index, v)
+        }
+        .AddHl { pair: index } => {
+            let v = read_pair(c, index)
+            bus.idle()
+            add_hl(mut c, v)
+        }
+        .IncPair { pair: index } => {
+            let v = read_pair(c, index)
+            bus.idle_increment(v)
+            write_pair(mut c, index, v + 1)
+        }
+        .DecPair { pair: index } => {
+            let v = read_pair(c, index)
+            bus.idle_increment(v)
+            write_pair(mut c, index, v - 1)
+        }
+        .StoreIndirect { pair: index } => {
+            let addr = indirect(mut c, index)
+            bus.write_cycle(addr, c.a)
+        }
+        .LoadIndirect { pair: index } => {
+            let addr = indirect(mut c, index)
+            c.a = if index >= 2 { bus.read_increment(addr) } else { bus.read_cycle(addr) }
+        }
+        .Inc { reg } => {
+            let v = read_reg(c, mut bus, reg)
+            let result = increment(mut c, v, false)
+            write_reg(mut c, mut bus, reg, result)
+        }
+        .Dec { reg } => {
+            let v = read_reg(c, mut bus, reg)
+            let result = increment(mut c, v, true)
+            write_reg(mut c, mut bus, reg, result)
+        }
+        .Immediate { reg } => {
+            let v = fetch(mut c, mut bus)
+            write_reg(mut c, mut bus, reg, v)
+        }
+        .Accumulator { op } => accumulator(mut c, op)
+        .Load { dst, src } => {
+            let v = read_reg(c, mut bus, src)
+            write_reg(mut c, mut bus, dst, v)
+        }
+        .Alu { op, src } => {
+            let v = read_reg(c, mut bus, src)
+            alu(mut c, op, v)
+        }
+        .AluImmediate { op } => {
+            let v = fetch(mut c, mut bus)
+            alu(mut c, op, v)
+        }
+        .StoreHigh => {
+            let v = fetch(mut c, mut bus)
+            bus.write_cycle(0xff00 | v.to_u16(), c.a)
+        }
+        .LoadHigh => {
+            let v = fetch(mut c, mut bus)
+            c.a = bus.read_cycle(0xff00 | v.to_u16())
+        }
+        .StoreC => bus.write_cycle(0xff00 | c.c.to_u16(), c.a)
+        .LoadC => c.a = bus.read_cycle(0xff00 | c.c.to_u16())
+        .StoreAddress => {
+            let addr = fetch_word(mut c, mut bus)
+            bus.write_cycle(addr, c.a)
+        }
+        .LoadAddress => {
+            let addr = fetch_word(mut c, mut bus)
+            c.a = bus.read_cycle(addr)
+        }
+        .Rotate { op, reg } => {
+            let v = read_reg(c, mut bus, reg)
+            let result = rotate(mut c, op, v)
+            write_reg(mut c, mut bus, reg, result)
+        }
+        .Bit { bit, reg } => {
+            let v = read_reg(c, mut bus, reg)
+            c.f = (c.f & FLAG_C) | FLAG_H | zero(v & (1u8 << bit))
+        }
+        .Reset { bit, reg } => {
+            let v = read_reg(c, mut bus, reg)
+            write_reg(mut c, mut bus, reg, v & ~(1u8 << bit))
+        }
+        .Set { bit, reg } => {
+            let v = read_reg(c, mut bus, reg)
+            write_reg(mut c, mut bus, reg, v | (1u8 << bit))
+        }
+    }
+}
+
+// An interrupt takes five cycles. Re-sample IE after the high byte of
+// the return address lands, since a stack at $0000 can write to IE.
+@overflow(wrap)
+priv fn service_irq<B: CpuBus>(mut c: Cpu, mut bus: B) {
+    c.ime = false
+    c.enable_next = false
+    // EI followed by a HALT with an interrupt already pending leaves
+    // the return address on HALT. The prefetched byte was not consumed.
+    if c.halt_bug { c.pc -= 1 }
+    c.halt_bug = false
+    // An immediate speed-switch interrupt overlaps the two idle cycles
+    // with the prefetched STOP padding byte and divider reset.
+    if c.prefetched.is_none() { bus.idle(); bus.idle_increment(c.sp) }
+    c.prefetched = .None
+    c.sp -= 1
+    bus.write_cycle(c.sp, (c.pc >> 8).to_u8())
+    let requests = bus.pending()
+    c.sp -= 1
+    bus.write_cycle(c.sp, c.pc.to_u8())
+    c.pc = 0
+    for n in 0..5u64 {
+        let mask = 1u8 << n.to_u8()
+        if requests & mask != 0 {
+            bus.acknowledge(mask)
+            c.pc = 0x40 + n.to_u16() * 8
+            break
+        }
+    }
+    bus.idle()
+}
+
+@overflow(wrap)
+priv fn step<B: CpuBus>(mut c: Cpu, mut bus: B) {
+    if c.locked || c.stopped { bus.idle(); return }
+    if c.halted || c.ime {
+        if bus.interrupt_edge(c.halted) {
+            c.halted = false
+            if c.ime { service_irq(mut c, mut bus); return }
+        }
+        if c.halted { bus.idle(); return }
+    }
+    let enable = c.enable_next
+    c.enable_next = false
+    let opcode = if c.prefetched is .Some(byte) { byte }
+        else if c.halt_bug { bus.read_cycle(c.pc) } else { bus.read_increment(c.pc) }
+    c.prefetched = .None
+    if c.halt_bug { c.halt_bug = false } else { c.pc += 1 }
+    let inst = if opcode == 0xcb {
+        Instruction.decode(256 + fetch(mut c, mut bus).to_u64())
+    } else { Instruction.decode(opcode.to_u64()) }
+    execute(mut c, mut bus, inst)
+    if enable && !(inst is .Di) { c.ime = true }
+}

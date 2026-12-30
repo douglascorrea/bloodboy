@@ -1,0 +1,90 @@
+namespace bloodboy
+
+priv const PALETTES: [u32; 16] = [
+    0xe0ecac, 0x9eba69, 0x48664c, 0x172d29,
+    0xffffff, 0xaaaaaa, 0x555555, 0x000000,
+    0xffe7c7, 0xf69471, 0x9b3750, 0x321933,
+    0xe2f6f4, 0x80c4cc, 0x4d668e, 0x201e41,
+]
+
+priv const PALETTE_NAMES: [str; 4] = ["Olive", "Mono", "Ember", "Glacier"]
+priv const BOOT_FRAMES: u64 = 114
+
+// Original 32 x 9 pixel wordmark. Fall into place at two LCD pixels per texel.
+// Neither the cartridge logo nor an external boot ROM is used or modified.
+priv const WORDMARK: [str; 9] = [
+    "######..##...................##.",
+    "##...##.##...................##.",
+    "##...##.##...####...####...####.",
+    "##..##..##..##..##.##..##.##.##.",
+    "######..##..##..##.##..##.##.##.",
+    "##...##.##..##..##.##..##.##.##.",
+    "##...##.##..##..##.##..##.##.##.",
+    "##...##.##..##..##.##..##.##.##.",
+    "######...##..####...####...####.",
+]
+
+priv fn splash(mut pixels: Vec<u8>, elapsed: u64) {
+    for i in 0..pixels.len() { pixels[i] = 0 }
+    let position = std.num.min(elapsed, 72u64) * 81 / 72
+    for row in 0..9u64 {
+        let y = position + row * 2
+        if y < 18 { continue }
+        for col in 0..WORDMARK[row].len() {
+            if WORDMARK[row].byte(col) != 35 { continue }
+            let i = ((y - 18) * WIDTH + 48 + col * 2) * 2
+            pixels[i] = 3
+            pixels[i + 2] = 3
+            pixels[i + 320] = 3
+            pixels[i + 322] = 3
+        }
+    }
+}
+
+priv fn expand5(value: u16) -> u32 {
+    let n = value.to_u32() & 31
+    (n << 3) | (n >> 2)
+}
+
+priv fn rgb_at(pixels: [u8], i: u64, color: bool, palette: u64) -> u32 {
+    if !color { return PALETTES[palette * 4 + (pixels[i] & 3).to_u64()] }
+    let raw = pair(pixels[i + 1], pixels[i])
+    (expand5(raw) << 16) | (expand5(raw >> 5) << 8) | expand5(raw >> 10)
+}
+
+priv fn rgba_frame(pixels: [u8], color: bool, palette: u64, mut rgba: Vec<u8>) {
+    for i in 0..(WIDTH * HEIGHT) {
+        let rgb = rgb_at(pixels, i * 2, color, palette)
+        rgba[i * 4] = (rgb >> 16).to_u8()
+        rgba[i * 4 + 1] = (rgb >> 8).to_u8()
+        rgba[i * 4 + 2] = rgb.to_u8()
+        rgba[i * 4 + 3] = 255
+    }
+}
+
+priv fn write_png(path: str, width: u64, height: u64, move rgba: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let img = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move rgba }
+    let .Ok(bytes) = try image.png_encode(img) else { return false }
+    (try std.sys.Fs.write_atomic(path, bytes)).is_ok()
+}
+
+priv fn screenshot(path: str, pixels: [u8], color: bool, palette: u64) -> bool needs { std.sys.Fs } {
+    let rgba: Vec<u8> = Vec.filled(WIDTH * HEIGHT * 4, 0)
+    rgba_frame(pixels, color, palette, mut rgba)
+    write_png(path, WIDTH, HEIGHT, move rgba)
+}
+
+priv fn capture(path: str, first: Machine, peer: [Machine], palette: u64) -> bool needs { std.sys.Fs } {
+    if peer.is_empty() { return screenshot(path, first.bus.board.video.screen, first.bus.cart.color, palette) }
+    let pitch = WIDTH * 4
+    let rgba: Vec<u8> = Vec.filled(2 * pitch * HEIGHT, 0)
+    let panel: Vec<u8> = Vec.filled(pitch * HEIGHT, 0)
+    for i in 0..2u64 {
+        let m = if i == 0 { first } else { peer[0] }
+        rgba_frame(m.bus.board.video.screen, m.bus.cart.color, palette, mut panel)
+        for y in 0..HEIGHT {
+            for x in 0..pitch { rgba[(y * 2 + i) * pitch + x] = panel[y * pitch + x] }
+        }
+    }
+    write_png(path, WIDTH * 2, HEIGHT, move rgba)
+}

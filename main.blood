@@ -1,0 +1,189 @@
+namespace bloodboy
+
+@derive(Copy)
+priv struct Press { start: u64, count: u64, mask: u8 }
+
+priv struct Options {
+    path: str = ""
+    link: str = ""
+    frames: u64 = 0
+    native_frames: bool = false
+    png: str = ""
+    palette: u64 = 0
+    dmg: bool = false
+    muted: bool = false
+    render_ui: bool = false
+    skip_boot: bool = false
+    peek: Vec<u16> = []
+    presses: Vec<Press> = []
+    presses2: Vec<Press> = []
+}
+
+priv fn press_arg(value: str) -> Option<Press> {
+    let parts = value.split(":")
+    if parts.len() != 3 { return .None }
+    let start = std.num.parse_u64(parts[0]) ?? std.u64.MAX
+    let count = std.num.parse_u64(parts[1]) ?? 0
+    let mask = std.num.parse_u64(parts[2]) ?? 256
+    if start == std.u64.MAX || count == 0 || mask > 255 { return .None }
+    .Some(Press { start, count, mask: mask.to_u8() })
+}
+
+priv fn parse_options(args: [str]) -> Option<Options> {
+    let opts = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        match key {
+            "--dmg" => opts.dmg = true
+            "--mute" => opts.muted = true
+            "--render-ui" => opts.render_ui = true
+            "--skip-boot" => opts.skip_boot = true
+            "--headless" | "--frames" | "--png" | "--palette" | "--press" | "--press2" | "--link" | "--peek" => {
+                if i >= args.len() { return .None }
+                let arg = args[i]
+                i += 1
+                match key {
+                    "--peek" => {
+                        let hex = std.text.strip_prefix(arg, "0x") ?? arg.clone()
+                        let address = std.num.parse_u64_radix(hex, 16) ?? 65536
+                        if address > 65535 { return .None }
+                        opts.peek.push(address.to_u16())
+                    }
+                    "--link" => {
+                        if arg.is_empty() || !opts.link.is_empty() { return .None }
+                        opts.link = arg.clone()
+                    }
+                    "--png" => {
+                        if !std.text.ascii_lower_str(arg).ends_with(".png") { return .None }
+                        opts.png = arg.clone()
+                    }
+                    "--headless" | "--frames" => {
+                        if opts.frames != 0 { return .None }
+                        opts.native_frames = key == "--frames"
+                        opts.frames = std.num.parse_u64(arg) ?? 0
+                        if opts.frames == 0 { return .None }
+                    }
+                    "--palette" => {
+                        opts.palette = std.num.parse_u64(arg) ?? 4
+                        if opts.palette >= 4 { return .None }
+                    }
+                    _ => {
+                        let .Some(p) = press_arg(arg) else { return .None }
+                        if key == "--press2" { opts.presses2.push(p) } else { opts.presses.push(p) }
+                    }
+                }
+            }
+            _ => {
+                if key.starts_with("-") || !opts.path.is_empty() { return .None }
+                opts.path = key.clone()
+            }
+        }
+    }
+    if opts.render_ui && (opts.png.is_empty() || opts.native_frames) { return .None }
+    if !opts.presses2.is_empty() && opts.link.is_empty() { return .None }
+    if opts.frames == 0 && (!opts.peek.is_empty() || !opts.png.is_empty() || !opts.presses.is_empty() || !opts.presses2.is_empty()) { return .None }
+    if opts.frames > 0 && opts.path.is_empty() { return .None }
+    if !opts.png.is_empty() && (opts.path == opts.png || opts.link == opts.png) { return .None }
+    .Some(move opts)
+}
+
+priv fn input_at(presses: [Press], n: u64) -> u8 {
+    let keys: u8 = 0
+    for p in presses {
+        if n >= p.start && n - p.start < p.count { keys |= p.mask }
+    }
+    keys
+}
+
+// Preserve readable test output without passing cartridge control bytes to the terminal.
+priv fn readable(bytes: [u8]) -> str {
+    let encoded = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for byte in bytes {
+        if (byte >= 32 && byte < 127) || byte == 10 || byte == 9 { encoded.push_byte(byte) }
+        else {
+            encoded.push_byte(92)
+            encoded.push_byte(120)
+            encoded.push_byte(hex.byte((byte >> 4).to_u64()))
+            encoded.push_byte(hex.byte((byte & 15).to_u64()))
+        }
+    }
+    encoded.into_str_lossy()
+}
+
+priv fn diagnostics(m: Machine, peek: [u16]) -> str {
+    let serial = readable(m.bus.serial)
+    let status = "Serial  $serial"
+    let ram = m.bus.board.mapper.ram
+    if ram.len() >= 5 && ram[1] == 0xde && ram[2] == 0xb0 && ram[3] == 0x61 {
+        let end: u64 = 4
+        while end < ram.len() && end < 4096 && ram[end] != 0 { end += 1 }
+        let msg = readable(ram.view_of()[4..end])
+        status = "Test RAM  ${ram[0]}  $msg"
+    }
+    let memory = std.bytes.Bytes.new()
+    for addr in peek {
+        memory.push_str("Memory ")
+        memory.push_hex(addr.to_u64(), 4, .Upper)
+        memory.push_str(" = ")
+        memory.push_hex(read_bus(m.bus, addr).to_u64(), 2, .Upper)
+        memory.push_byte(10)
+    }
+    let dump = memory.into_str_lossy()
+    let crc = std.hash.crc32(m.bus.board.video.screen)
+    "${m.bus.cart.title}  ${m.bus.cart.controller}  VBlanks ${m.bus.board.video.frames}  LCD CRC $crc\n${m.cpu}\n$status\n$dump"
+}
+
+priv fn headless(opts: Options) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let cart = load_cartridge(opts.path) catch {
+        err => { std.sys.Stdio.eprintln(load_message(err)); return 2 }
+    }
+    if opts.dmg { cart.color = false }
+    let m = power_on(move cart)
+    let peer: Vec<Machine> = []
+    if !opts.link.is_empty() {
+        let other = load_cartridge(opts.link) catch {
+            err => { std.sys.Stdio.eprintln(load_message(err)); return 2 }
+        }
+        if opts.dmg { other.color = false }
+        peer.push(power_on(move other))
+    }
+    let intro = if opts.render_ui && !opts.skip_boot { BOOT_FRAMES - 1 } else { 0u64 }
+    let n = opts.frames - std.num.min(opts.frames, intro)
+    for i in 0..n {
+        play_frame(mut m, mut peer, input_at(opts.presses, i), input_at(opts.presses2, i))
+        if m.cpu.locked || (!peer.is_empty() && peer[0].cpu.locked) { break }
+    }
+    std.sys.Stdio.write_out(diagnostics(m, opts.peek))?
+    if !peer.is_empty() { std.sys.Stdio.write_out(diagnostics(peer[0], opts.peek))? }
+    if !opts.png.is_empty() {
+        let ok = if opts.render_ui { render_window(m, peer, opts) } else { capture(opts.png, m, peer, opts.palette) }
+        if !ok { std.sys.Stdio.eprintln("Could not write ${opts.png}"); return 2 }
+    }
+    if m.cpu.locked || (!peer.is_empty() && peer[0].cpu.locked) { 1 } else { 0 }
+}
+
+priv const HELP: str = """
+Bloodboy
+  bloodboy [ROM.gb | ROM.gbc | archive.zip] [--link ROM2] [--mute] [--dmg] [--skip-boot] [--palette 0..3]
+  bloodboy ROM --headless N [--png output.png] [--render-ui] [--peek HEX] [--press START:DURATION:MASK] ...
+  bloodboy ROM --frames N [--png window.png] [--link ROM2] [--press2 START:DURATION:MASK] ...
+  bloodboy --vectors PATH/TO/sm83/v1
+With no cartridge, the native file picker opens. ? shows controls. Return skips the Blood splash.
+--headless runs offline without battery saves. Add --render-ui for the full window and boot sequence.
+--frames runs the native app for N display frames. Input intervals use zero-based cartridge frames.
+Key masks are decimal. Right 1, Left 2, Up 4, Down 8, A 16, B 32, Select 64, Start 128.
+"""
+
+pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "--vectors" { return check_vectors(args[1])? }
+        if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.write_out(HELP)?; return 0 }
+        let .Some(opts) = parse_options(args) else { std.sys.Stdio.eprintln(HELP); return 2 }
+        if opts.frames > 0 && !opts.native_frames { return headless(opts)? }
+        provide { ui.desktop.DesktopSys, ui.desktop.Host.Live, Output } { run_native(opts) }
+    }
+}

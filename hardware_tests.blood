@@ -1,0 +1,202 @@
+namespace bloodboy
+
+test "P1 combines active-low rows and requests an interrupt only on falling edges" (seed: u64, mut t: std.Tape) {
+    let m = test_machine()?
+    let row = t.pick(4).to_u8() << 4
+    let before = t.pick(256).to_u8()
+    let after = t.pick(256).to_u8()
+    write_bus(mut m.bus, 0xff00, row)
+    set_keys(mut m, before)
+    let old = read_bus(m.bus, 0xff00)
+    write_bus(mut m.bus, 0xff0f, 0)
+    set_keys(mut m, after)
+    let value = read_bus(m.bus, 0xff00)
+    assert value & 0xf0 == 0xc0 | row
+    for i in 0..4u64 {
+        let pin = 1u8 << i.to_u8()
+        let held = (row & 16 == 0 && after & pin != 0) || (row & 32 == 0 && after & (pin << 4) != 0)
+        assert (value & pin == 0) == held
+    }
+    assert (read_bus(m.bus, 0xff0f) & 16 != 0) == (old & ~value & 15 != 0)
+    write_bus(mut m.bus, 0xff0f, 0)
+    set_keys(mut m, after)
+    assert read_bus(m.bus, 0xff0f) & 16 == 0
+}
+
+test "WRAM banks, echo addresses and VRAM banks stay independent" (seed: u64, mut t: std.Tape) {
+    let m = test_machine()?
+    m.bus.cart.color = true
+    write_bus(mut m.bus, 0xff40, 0)
+    let off = t.pick(0xe00).to_u16()
+    let v = t.pick(256).to_u8()
+    for i in 1u64..8 {
+        write_bus(mut m.bus, 0xff70, i.to_u8())
+        write_bus(mut m.bus, 0xf000 + off, v ^ i.to_u8())
+    }
+    for i in 0..8u64 {
+        write_bus(mut m.bus, 0xff70, i.to_u8())
+        assert read_bus(m.bus, 0xd000 + off) == v ^ std.num.max(1u8, i.to_u8())
+    }
+    write_bus(mut m.bus, 0xc000 + off, v)
+    assert read_bus(m.bus, 0xe000 + off) == v
+    write_bus(mut m.bus, 0x8000 + off, v)
+    write_bus(mut m.bus, 0xff4f, 1)
+    write_bus(mut m.bus, 0x8000 + off, ~v)
+    assert read_bus(m.bus, 0x8000 + off) == ~v
+    write_bus(mut m.bus, 0xff4f, 0)
+    assert read_bus(m.bus, 0x8000 + off) == v
+}
+
+test "TIMA follows selected divider edges, including wraparound" (seed: u64, mut t: std.Tape) {
+    let m = test_machine()?
+    let start = t.pick(16384) * 4
+    let clocks: [u64; 4] = [1024, 16, 64, 256]
+    let pick = t.pick(4)
+    let cycles = t.pick(500)
+    m.bus.board.divider = start.to_u16()
+    write_bus(mut m.bus, 0xff07, pick.to_u8() | 4)
+    for _ in 0..cycles { tick_timer(mut m.bus.board) }
+    let expected = (start + 4 * cycles) / clocks[pick] - start / clocks[pick]
+    assert read_bus(m.bus, 0xff05) == expected.to_u8()
+    assert m.bus.board.divider == (start + cycles * 4).to_u16()
+}
+
+test "TIMA overflow is delayed, cancellable, then reloads TMA" {
+    let m = test_machine()?
+    for pass in 0..2u64 {
+        write_bus(mut m.bus, 0xff04, 0)
+        write_bus(mut m.bus, 0xff06, 37)
+        write_bus(mut m.bus, 0xff05, 255)
+        write_bus(mut m.bus, 0xff07, 5)
+        for _ in 0..4u64 { tick(mut m.bus) }
+        assert read_bus(m.bus, 0xff05) == 0 && m.bus.board.mem[0xff0f] & 4 == 0
+        if pass == 0 { write_bus(mut m.bus, 0xff05, 7) }
+        tick(mut m.bus)
+        if pass == 0 {
+            assert read_bus(m.bus, 0xff05) == 7 && m.bus.board.mem[0xff0f] & 4 == 0
+        } else {
+            assert read_bus(m.bus, 0xff05) == 37 && m.bus.board.mem[0xff0f] & 4 == 4
+            write_bus(mut m.bus, 0xff05, 7)
+            assert read_bus(m.bus, 0xff05) == 37
+            write_bus(mut m.bus, 0xff06, 13)
+            assert read_bus(m.bus, 0xff05) == 13
+        }
+    }
+}
+
+test "DMA drives the source bus, blocks OAM, leaves HRAM writable and copies exactly 160 bytes" (seed: u64, mut t: std.Tape) {
+    let m = test_machine()?
+    write_bus(mut m.bus, 0xff40, 0)
+    let base = t.pick(256).to_u8()
+    let untouched = m.bus.board.mem[0xfea0]
+    for i in 0..160u64 { m.bus.board.mem[0xc100 + i] = base ^ i.to_u8() }
+    write_bus(mut m.bus, 0xff46, 0xc1)
+    tick(mut m.bus)
+    assert m.bus.board.dma_start == 1
+    for i in 0..160u64 {
+        tick(mut m.bus)
+        assert read_bus(m.bus, 0x0100) == base ^ i.to_u8()
+        assert read_bus(m.bus, 0xfe00) == 255
+        write_bus(mut m.bus, 0xff80, i.to_u8())
+        write_bus(mut m.bus, 0xc100, 0)
+        assert read_bus(m.bus, 0xff80) == i.to_u8()
+    }
+    tick(mut m.bus)
+    for i in 0..160u64 { assert read_bus(m.bus, 0xfe00 + i.to_u16()) == base ^ i.to_u8() }
+    assert m.bus.board.mem[0xfea0] == untouched && read_bus(m.bus, 0xc100) == base
+}
+
+test "Color general DMA and HBlank DMA obey length, speed, cancellation and destination bank" {
+    let m = test_machine()?
+    m.bus.cart.color = true
+    for i in 0..64u64 { m.bus.board.mem[0xc000 + i] = (i + 7).to_u8() }
+    write_bus(mut m.bus, 0xff4f, 1)
+    write_bus(mut m.bus, 0xff51, 0xc0)
+    write_bus(mut m.bus, 0xff52, 0x0f)
+    write_bus(mut m.bus, 0xff53, 0xe0)
+    write_bus(mut m.bus, 0xff54, 0x0f)
+    write_bus(mut m.bus, 0xff55, 1)
+    m.bus.idle()
+    assert m.bus.board.dots == 68
+    assert read_bus(m.bus, 0xff55) == 255
+    for i in 0..32u64 {
+        assert m.bus.board.mem[VRAM1 + i] == (i + 7).to_u8()
+    }
+    write_bus(mut m.bus, 0xff4d, 1)
+    assert !m.bus.stop_clock()
+    assert m.bus.board.fast && read_bus(m.bus, 0xff4d) == 0xfe
+    write_bus(mut m.bus, 0xff55, 0x81)
+    for _ in 0..150u64 { m.bus.idle() }
+    assert m.bus.board.hdma && m.bus.board.mem[0xff55] == 0
+    assert m.bus.board.mem[VRAM1 + 47] == 54 && m.bus.board.mem[VRAM1 + 48] == 0
+    write_bus(mut m.bus, 0xff55, 0)
+    assert !m.bus.board.hdma && read_bus(m.bus, 0xff55) == 0x80
+}
+
+test "internal serial clock shifts out a byte, receives ones and signals completion" (seed: u64, mut t: std.Tape) {
+    let m = test_machine()?
+    let byte = t.pick(256).to_u8()
+    let fast = t.pick(2) != 0
+    m.bus.cart.color = fast
+    m.bus.board.serial_timer = 0
+    write_bus(mut m.bus, 0xff01, byte)
+    write_bus(mut m.bus, 0xff02, 0x83)
+    let cycles: u64 = if fast { 32 } else { 1024 }
+    for _ in 0..(cycles - 1) { tick_serial(mut m.bus) }
+    assert m.bus.serial.is_empty()
+    assert read_bus(m.bus, 0xff02) & 128 != 0
+    tick_serial(mut m.bus)
+    assert read_bus(m.bus, 0xff01) == 255
+    assert read_bus(m.bus, 0xff02) & 128 == 0
+    assert read_bus(m.bus, 0xff0f) & 8 == 8
+    assert m.bus.serial.len() == 1 && m.bus.serial[0] == byte
+}
+
+test "STOP freezes local clocks, leaves the cable peer running and wakes on a new button press" {
+    let m = test_machine()?
+    m.bus.cart.rom[0x100] = 0x10
+    m.bus.cart.rom[0x101] = 0
+    m.bus.cart.rom[0x102] = 0x18
+    m.bus.cart.rom[0x103] = 0xfe
+    let other = test_machine()?
+    let before = m.bus.board.video.dot
+    linked_frame(mut m, mut other)
+    assert m.cpu.stopped && m.cpu.pc == 0x102
+    assert m.bus.board.divider == 0 && m.bus.board.video.dot == before + 4
+    assert other.bus.board.video.frames == 1
+    frame(mut m)
+    assert m.bus.samples.is_empty() && m.bus.board.video.dot == before + 4
+    assert m.bus.board.dots == FRAME_DOTS * 2
+    set_keys(mut m, 16)
+    frame(mut m)
+    assert !m.cpu.stopped && m.bus.board.video.frames == 1
+    assert !m.bus.samples.is_empty()
+}
+
+test "RTC follows the cartridge oscillator through STOP and register writes" {
+    let m = test_machine()?
+    m.cpu.stopped = true
+    frame(mut m)
+    assert m.bus.board.mapper.rtc.phase == FRAME_DOTS
+    let r = m.bus.board.mapper.rtc
+    tick_rtc(mut r, CLOCK_HZ - FRAME_DOTS - 1)
+    assert r.seconds == 0
+    tick_rtc(mut r, 1)
+    assert r.seconds == 1
+    tick_rtc(mut r, CLOCK_HZ / 2)
+    write_clock(mut r, 12, 0x40)
+    tick_rtc(mut r, CLOCK_HZ * 3)
+    write_clock(mut r, 12, 0)
+    tick_rtc(mut r, CLOCK_HZ / 2)
+    assert r.seconds == 2 && r.phase == 0
+    tick_rtc(mut r, CLOCK_HZ / 2)
+    write_clock(mut r, 8, 17)
+    tick_rtc(mut r, CLOCK_HZ / 2)
+    assert r.seconds == 17
+    write_clock(mut r, 9, 63)
+    write_clock(mut r, 8, 59)
+    tick_rtc(mut r, CLOCK_HZ)
+    assert r.minutes == 0 && r.hours == 0
+    tick_rtc(mut r, CLOCK_HZ * 86400)
+    assert r.seconds == 0 && r.days == 1
+}

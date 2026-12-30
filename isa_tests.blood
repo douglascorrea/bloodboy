@@ -1,0 +1,24 @@
+namespace bloodboy
+
+test "SM83 has eleven lock-ups and a full CB page" {
+    let count: u64 = 0
+    for n in 0..256u64 {
+        if Instruction.decode(n) is .Lock { count += 1 }
+        assert !(Instruction.decode(n + 256) is .Lock)
+    }
+    assert count == 11
+    assert Instruction.decode(0x76) is .Halt
+    assert Instruction.decode(0xcb) is .Prefix
+}
+
+test "CB operands round trip every generated bit and register index" (seed: u64, mut tape: std.Tape) {
+    let op = tape.pick(256)
+    let raw = match Instruction.decode(256 + op) {
+        .Rotate { op, reg } => op * 8 + reg
+        .Bit { bit, reg } => 0x40u8 + bit * 8 + reg
+        .Reset { bit, reg } => 0x80u8 + bit * 8 + reg
+        .Set { bit, reg } => 0xc0u8 + bit * 8 + reg
+        _ => 0u8
+    }
+    assert raw == op
+}

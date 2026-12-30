@@ -1,0 +1,107 @@
+namespace bloodboy
+
+// Optional standalone test entry point. No third-party ROMs or vectors are bundled.
+@derive(Copy, Eq, Show)
+priv enum BusEvent { Read { addr: u16, value: u8 }, Write { addr: u16, value: u8 }, Idle }
+
+priv struct TraceBus {
+    mem: Vec<u8>
+    events: Vec<BusEvent> = []
+    irq: u8 = 0
+}
+
+impl CpuBus for TraceBus {
+    fn read_cycle(mut bus: TraceBus, addr: u16) -> u8 {
+        let value = bus.mem[addr.to_u64()]
+        bus.events.push(.Read { addr, value })
+        value
+    }
+    fn write_cycle(mut bus: TraceBus, addr: u16, value: u8) {
+        bus.mem[addr.to_u64()] = value
+        bus.events.push(.Write { addr, value })
+    }
+    fn idle(mut bus: TraceBus) { bus.events.push(.Idle) }
+    fn pending(bus: TraceBus) -> u8 { bus.irq }
+    fn acknowledge(mut bus: TraceBus, mask: u8) { bus.irq &= ~mask }
+    fn stop_clock(mut bus: TraceBus) -> bool { true }
+}
+
+priv fn cpu_from_json(o: std.json.Cursor) -> Cpu fails { std.json.Bad } {
+    Cpu {
+        a: o.field("a")?.as_u64()?.to_u8(), f: o.field("f")?.as_u64()?.to_u8(),
+        b: o.field("b")?.as_u64()?.to_u8(), c: o.field("c")?.as_u64()?.to_u8(),
+        d: o.field("d")?.as_u64()?.to_u8(), e: o.field("e")?.as_u64()?.to_u8(),
+        h: o.field("h")?.as_u64()?.to_u8(), l: o.field("l")?.as_u64()?.to_u8(),
+        pc: o.field("pc")?.as_u64()?.to_u16(), sp: o.field("sp")?.as_u64()?.to_u16(),
+        ime: o.field("ime")?.as_u64()? == 1,
+        enable_next: o.u64_or("ei", 0)? == 1,
+    }
+}
+
+priv fn check_vector(mut bus: TraceBus, row: std.json.Cursor) -> str fails { std.json.Bad } {
+    let initial = row.field("initial")?
+    let expected = row.field("final")?
+    let cpu = cpu_from_json(initial)?
+    let before = initial.field("ram")?
+    while before.next_elem()? is .Some(cell) {
+        bus.mem[cell.index(0)?.as_u64()?] = cell.index(1)?.as_u64()?.to_u8()
+    }
+    let opcode = bus.mem[cpu.pc.to_u64()]
+    bus.events.clear()
+    step(mut cpu, mut bus)
+    let want = cpu_from_json(expected)?
+    // The oracle stops at the opcode fetch for STOP and counts two idle
+    // samples after HALT/STOP. We consume the STOP pad and idle on later steps.
+    if opcode == 0x10 { want.stopped = true; want.pc = want.pc.wrapping_add(1) }
+    if opcode == 0x76 { want.halted = true }
+    if cpu != want { return "expected $want, got $cpu" }
+    let after = expected.field("ram")?
+    while after.next_elem()? is .Some(cell) {
+        let addr = cell.index(0)?.as_u64()?
+        if bus.mem[addr] != cell.index(1)?.as_u64()? { return "memory at $addr" }
+    }
+    let cycles = row.field("cycles")?
+    let n: u64 = 0
+    while cycles.next_elem()? is .Some(cycle) {
+        let pins = cycle.index(2)?.as_str()?
+        if (cpu.stopped || cpu.halted) && n >= 1 && pins == "---" { continue }
+        if n >= bus.events.len() { return "missing cycle $n" }
+        let event: BusEvent = if pins == "---" { .Idle } else {
+            let addr = cycle.index(0)?.as_u64()?.to_u16()
+            let value = cycle.index(1)?.as_u64()?.to_u8()
+            if pins == "r-m" { .Read { addr, value } } else { .Write { addr, value } }
+        }
+        let seen = bus.events[n]
+        if event != seen { return "cycle $n expected $event, got $seen" }
+        n += 1
+    }
+    if n != bus.events.len() { return "extra cycles after $n" }
+    ""
+}
+
+priv fn check_vectors(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let bus = TraceBus { mem: Vec.filled(65536, 0) }
+    let total: u64 = 0
+    let failed: u64 = 0
+    let entries = std.sys.Fs.list(root)?
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let file = std.sys.Fs.read(std.path.join(root, entry.name))?
+        let rows = std.json.Cursor.new(file)
+        let report = true
+        while rows.next_elem()? is .Some(row) {
+            let problem = check_vector(mut bus, row)?
+            if !problem.is_empty() {
+                failed += 1
+                if report {
+                    let name = row.field("name")?.as_str()?
+                    std.sys.Stdio.eprintln("$name $problem")
+                    report = false
+                }
+            }
+            total += 1
+        }
+    }
+    std.sys.Stdio.write_out("$total instruction vectors, $failed failed\n")?
+    if failed == 0 && total > 0 { 0 } else { 1 }
+}

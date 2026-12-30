@@ -1,0 +1,106 @@
+namespace bloodboy
+
+priv fn test_bus() -> TraceBus { TraceBus { mem: Vec.filled(65536, 0) } }
+
+test "arithmetic flags agree with signed wide arithmetic" (seed: u64, mut t: std.Tape) {
+    let a = t.pick(256).to_i16()
+    let b = t.pick(256).to_i16()
+    let carry_in = t.pick(2).to_i16()
+    for op in 0u64..8 {
+        let c = Cpu { a: a.to_u8(), f: carry_in.to_u8() << 4 }
+        alu(mut c, op.to_u8(), b.to_u8())
+        let extra = if op == 1 || op == 3 { carry_in } else { 0i16 }
+        let difference = op == 2 || op == 3 || op == 7
+        let result = match op {
+            0 | 1 => a + b + extra
+            4 => a & b
+            5 => a ^ b
+            6 => a | b
+            _ => a - b - extra
+        }
+        let half = if op < 4 || op == 7 { (a ^ b ^ result) & 0x10 != 0 } else { op == 4 }
+        assert c.f & 15 == 0
+        assert (c.f & FLAG_H != 0) == half
+        assert (c.f & FLAG_N != 0) == difference
+        assert (c.f & FLAG_C != 0) == (result < 0 || result > 255)
+        assert (c.f & FLAG_Z != 0) == (result.to_u8() == 0)
+        assert c.a == (if op == 7 { a.to_u8() } else { result.to_u8() })
+    }
+}
+
+priv fn bcd(n: u64) -> u8 { (16 * (n / 10) + n % 10).to_u8() }
+
+test "DAA recovers decimal addition and subtraction" (seed: u64, mut t: std.Tape) {
+    let a = t.pick(100)
+    let b = t.pick(100)
+    let c = Cpu { a: bcd(a) }
+    alu(mut c, 0, bcd(b))
+    decimal_adjust(mut c)
+    assert c.a == bcd((a + b) % 100)
+    assert (c.f & FLAG_C != 0) == (a + b >= 100)
+    c.a = bcd(a)
+    alu(mut c, 2, bcd(b))
+    decimal_adjust(mut c)
+    assert c.a == bcd((100 + a - b) % 100)
+    assert (c.f & FLAG_C != 0) == (a < b)
+}
+
+test "CALL and RET round trip a wrapping stack and use six plus four cycles" (seed: u64, mut t: std.Tape) {
+    let sp = t.pick(65536).to_u16()
+    let pc = t.pick(65536).to_u16()
+    let dst = t.pick(65536).to_u16()
+    let c = Cpu { pc, sp }
+    let b = test_bus()
+    b.mem[pc.to_u64()] = 0xcd
+    b.mem[pc.wrapping_add(1).to_u64()] = dst.to_u8()
+    b.mem[pc.wrapping_add(2).to_u64()] = (dst >> 8).to_u8()
+    step(mut c, mut b)
+    assert c.pc == dst
+    assert c.sp == sp.wrapping_sub(2)
+    assert b.events.len() == 6
+    if dst != c.sp && dst != c.sp.wrapping_add(1) {
+        b.mem[dst.to_u64()] = 0xc9
+        step(mut c, mut b)
+        assert c.pc == pc.wrapping_add(3)
+        assert c.sp == sp
+        assert b.events.len() == 10
+    }
+}
+
+test "EI waits for the next instruction then the highest priority interrupt wins" {
+    let c = Cpu {}
+    let b = test_bus()
+    b.mem[0x100] = 0xfb
+    b.mem[0x101] = 0x04
+    b.irq = 0x1c
+    step(mut c, mut b)
+    assert !c.ime
+    step(mut c, mut b)
+    assert c.ime
+    assert c.b == 1
+    step(mut c, mut b)
+    assert c.pc == 0x50
+    assert !c.ime
+    assert b.irq == 0x18
+    assert b.mem[0xfffd] == 1 && b.mem[0xfffc] == 2
+    assert b.events.len() == 7
+}
+
+test "DI cancels queued EI and HALT bug repeats one fetch" {
+    let c = Cpu {}
+    let b = test_bus()
+    b.mem[0x100] = 0xfb
+    b.mem[0x101] = 0xf3
+    b.mem[0x102] = 0x76
+    b.mem[0x103] = 0x3e
+    b.irq = 1
+    step(mut c, mut b)
+    step(mut c, mut b)
+    assert !c.ime && !c.enable_next
+    step(mut c, mut b)
+    assert c.halt_bug
+    step(mut c, mut b)
+    assert c.a == 0x3e
+    assert c.pc == 0x104
+    assert !c.halt_bug
+}

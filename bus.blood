@@ -1,0 +1,296 @@
+namespace bloodboy
+
+// Bank 0 lives at the canonical address, extra VRAM/WRAM banks follow
+// 0xffff. The echo maps through the same bank selection as regular WRAM.
+priv fn physical(s: Board, address: u16) -> u64 {
+    let a = address.to_u64()
+    if a >= 0xe000 && a < 0xfe00 { a -= 0x2000 }
+    if a >= 0x8000 && a < 0xa000 && s.mem[0xff4f] & 1 != 0 { return a + 0x8000 }
+    if a >= 0xd000 && a < 0xe000 {
+        let bank = (s.mem[0xff70] & 7).to_u64()
+        if bank >= 2 { return 0x12000 + (bank - 2) * 4096 + (a & 4095) }
+    }
+    a
+}
+
+priv fn palette_address(s: Board, addr: u64) -> u64 {
+    let base: u64 = if addr == 0xff69 { BG_PALETTE } else { OBJ_PALETTE }
+    base + (s.mem[addr - 1] & 63).to_u64()
+}
+
+priv fn read_io(s: Board, addr: u64, color: bool) -> u8 {
+    let v = s.mem[addr]
+    if addr >= 0xff80 { return v }
+    if addr >= 0xff10 && addr < 0xff40 { return read_audio(s.audio, s.mem, addr, color) }
+    match addr {
+        0xff00 | 0xff01 | 0xff05 | 0xff06 => v
+        0xff02 => v | (if color { 0x7cu8 } else { 0x7eu8 })
+        0xff04 => (s.divider >> 8).to_u8()
+        0xff07 => v | 0xf8
+        0xff0f => v | 0xe0
+        0xff41 if s.fast => (v & 0xfc) | fast_mode(s.video)
+        0xff44 if s.video.line == 153 && (!s.video.fast_start || s.video.dot != 0) => 0
+        0xff44 if color && !s.video.fast_start && (s.video.dot == 450 || (!s.fast && s.video.dot == 451)) => v & (v + 1)
+        0xff44 if color && !s.video.fast_start && s.video.dot == 451 => v + 1
+        _ if addr >= 0xff40 && addr <= 0xff4b => v
+        _ if !color => 0xff
+        0xff4d => (v & 1) | 0x7e | flag(s.fast, 0x80)
+        0xff4f | 0xff6c => v | 0xfe
+        0xff55 | 0xff72 | 0xff73 | 0xff74 => v
+        0xff56 => (v & 0xc1) | 0x3e
+        0xff68 | 0xff6a => v | 0x40
+        0xff69 | 0xff6b => if s.video.mode == 3 { 0xff } else { s.mem[palette_address(s, addr)] }
+        0xff70 => v | 0xf8
+        0xff75 => v | 0x8f
+        0xff76 => channel_sample(s.audio, s.mem, 0) | (channel_sample(s.audio, s.mem, 1) << 4)
+        0xff77 => channel_sample(s.audio, s.mem, 2) | (channel_sample(s.audio, s.mem, 3) << 4)
+        _ => 255
+    }
+}
+
+priv fn start_vram_dma(mut s: Board, value: u8) {
+    if s.hdma && value & 0x80 == 0 {
+        s.hdma = false
+        s.transfer = false
+        s.mem[0xff55] |= 0x80
+        return
+    }
+    s.mem[0xff55] = value & 0x7f
+    s.hdma = value & 0x80 != 0 && s.mem[0xff40] & 128 != 0
+    s.transfer = !s.hdma || s.video.mode == 0
+}
+
+priv fn write_io(mut s: Board, addr: u64, v: u8, color: bool) {
+    if addr >= 0xff80 { s.mem[addr] = v; return }
+    if addr >= 0xff10 && addr < 0xff40 {
+        write_audio(mut s.audio, mut s.mem, addr, v, color)
+        return
+    }
+    match addr {
+        0xff00 => update_joypad(mut s, v)
+        0xff02 => {
+            s.mem[addr] = v & (if color { 0x83u8 } else { 0x81u8 })
+            s.serial_bits = 0
+        }
+        0xff04 | 0xff05 | 0xff06 | 0xff07 => write_timer(mut s, addr, v, color)
+        0xff0f => s.mem[addr] = 0xe0 | v
+        0xff40 => {
+            if (s.mem[addr] ^ v) & 128 != 0 { s.video.fast_start = s.fast && v & 128 != 0 }
+            lcd_control(mut s.video, mut s.mem, v, color)
+        }
+        0xff41 => {
+            if !color {
+                s.mem[addr] |= if s.video.mode == 3 { 0x70 } else { 0x78 }
+                update_stat(mut s.video, mut s.mem)
+            }
+            s.mem[addr] = (s.mem[addr] & 7) | (v & 0x78)
+            update_stat(mut s.video, mut s.mem)
+        }
+        0xff45 => { s.mem[addr] = v; update_stat(mut s.video, mut s.mem) }
+        0xff46 => { s.mem[addr] = v; s.dma_start = 2 }
+        0xff01 | 0xff42 | 0xff43 | 0xff47 | 0xff48 | 0xff49 | 0xff4a | 0xff4b => s.mem[addr] = v
+        _ if !color => {}
+        0xff4d | 0xff4f | 0xff6c => s.mem[addr] = v & 1
+        0xff51 | 0xff56 | 0xff72 | 0xff73 | 0xff74 | 0xff75 => s.mem[addr] = v
+        0xff52 | 0xff54 => s.mem[addr] = v & 0xf0
+        0xff53 => s.mem[addr] = v & 0x1f
+        0xff55 => start_vram_dma(mut s, v)
+        0xff68 | 0xff6a => s.mem[addr] = v & 0xbf
+        0xff69 | 0xff6b => {
+            let pos = palette_address(s, addr)
+            if s.video.mode != 3 { s.mem[pos] = v }
+            let spec = s.mem[addr - 1]
+            if spec & 0x80 != 0 { s.mem[addr - 1] = 0x80 | ((spec + 1) & 63) }
+        }
+        0xff70 => s.mem[addr] = v & 7
+        _ => {}
+    }
+}
+
+priv fn read_unlocked(cart: Cartridge, s: Board, addr: u16) -> u8 {
+    if addr < 0x8000 { return read_rom(cart, s.mapper, addr) }
+    if addr >= 0xa000 && addr < 0xc000 { return read_ram(cart, s.mapper, addr) }
+    if addr >= 0xff00 { return read_io(s, addr.to_u64(), cart.color) }
+    if addr >= 0xfea0 { return 0xff }
+    s.mem[physical(s, addr)]
+}
+
+priv fn dma_bus(addr: u16) -> u8 {
+    if addr >= 0x8000 && addr < 0xa000 { return 1 }
+    if addr >= 0xc000 { return 2 }
+    0
+}
+
+priv fn inaccessible(bus: Bus, addr: u16, writing: bool) -> bool {
+    if addr >= 0xff80 { return false }
+    if bus.board.dma_pos <= 160 && addr < 0xff00 {
+        if addr >= 0xfe00 { return true }
+        let source = dma_bus(bus.board.dma_source)
+        let target = dma_bus(addr)
+        if source == target || (!bus.cart.color && source != 1 && target != 1) { return true }
+    }
+    let v = bus.board.video
+    if addr >= 0x8000 && addr < 0xa000 {
+        if bus.cart.color {
+            if v.first_line && !bus.board.fast && !writing && v.dot == 80 { return false }
+            return v.mode == 3 || (bus.board.fast && v.mode == 2 && v.dot == 78)
+        }
+        return v.mode == 3 || (!writing && v.mode == 2 && v.dot >= 76)
+    }
+    if addr < 0xfe00 || addr >= 0xfea0 { return false }
+    if bus.cart.color {
+        if v.mode == 2 || v.mode == 3 { return true }
+        if writing && bus.board.fast && v.starting && v.dot == 78 { return true }
+        let lock_at: u16 = if bus.board.fast && !writing { 454 } else { 452 }
+        return (v.line < 143 || v.line == 153) && v.dot >= lock_at
+    }
+    if v.mode == 2 { return !writing || v.dot < 76 }
+    v.mode == 3 || (!writing && v.mode == 0 && (v.line < 143 || v.line == 153) && v.dot >= 452)
+}
+
+priv fn read_bus(bus: Bus, addr: u16) -> u8 {
+    if inaccessible(bus, addr, false) {
+        // A CPU read on the source bus sees the byte driven by the DMA
+        // controller. OAM itself still reads as open bus during the copy.
+        let pos = bus.board.dma_pos
+        if addr < 0xfe00 && pos >= 1 && pos <= 160 {
+            return bus.board.mem[0xfdff + pos.to_u64()]
+        }
+        return 0xff
+    }
+    read_unlocked(bus.cart, bus.board, addr)
+}
+
+priv fn write_bus(mut bus: Bus, addr: u16, v: u8) {
+    if inaccessible(bus, addr, true) { return }
+    if addr < 0x8000 { bank_register(bus.cart, mut bus.board.mapper, addr, v) }
+    else if addr >= 0xa000 && addr < 0xc000 { write_ram(bus.cart, mut bus.board.mapper, addr, v) }
+    else if addr >= 0xff00 { write_io(mut bus.board, addr.to_u64(), v, bus.cart.color) }
+    else if addr < 0xfea0 {
+        let i = physical(bus.board, addr)
+        if addr < 0xa000 { bus.board.video.handoff = false }
+        bus.board.mem[i] = v
+    }
+}
+
+priv fn tick_oam(cart: Cartridge, mut s: Board) {
+    if s.dma_start != 0 {
+        s.dma_start -= 1
+        if s.dma_start == 0 {
+            let page = s.mem[0xff46]
+            s.dma_source = (if page >= 0xe0 { page - 0x20 } else { page }).to_u16() << 8
+            s.dma_pos = 0
+        }
+    }
+    if s.dma_pos == 160 { s.dma_pos = 161 }
+    else if s.dma_pos < 160 {
+        let byte = read_unlocked(cart, s, s.dma_source + s.dma_pos)
+        s.mem[0xfe00 + s.dma_pos.to_u64()] = byte
+        s.dma_pos += 1
+    }
+}
+
+priv fn tick_devices(mut b: Bus, io: PixelWrite) {
+    let dots: u16 = if b.board.fast { 2 } else { 4 }
+    b.board.dots += dots.to_u64()
+    if b.cart.timer { tick_rtc(mut b.board.mapper.rtc, dots.to_u64()) }
+    tick_timer(mut b.board)
+    tick_serial(mut b)
+    if b.board.dma_pos <= 160 || b.board.dma_start != 0 { tick_oam(b.cart, mut b.board) }
+    let dma_pos = b.board.dma_pos
+    let hblank = tick_video(mut b.board.video, mut b.board.mem, dots, b.cart.color, dma_pos, io)
+    if hblank && b.board.hdma { b.board.transfer = true }
+    tick_audio(mut b.board.audio, b.board.mem, dots.to_u32(), mut b.samples)
+}
+
+priv fn tick(mut b: Bus) { tick_devices(mut b, PixelWrite {}) }
+
+priv fn transfer_block(mut b: Bus) {
+    let src = pair(b.board.mem[0xff51], b.board.mem[0xff52] & 0xf0)
+    let dest = pair(b.board.mem[0xff53] & 31, b.board.mem[0xff54] & 0xf0)
+    for i in 0..16u64 {
+        let v = read_unlocked(b.cart, b.board, src + i.to_u16())
+        let offset = physical(b.board, 0x8000 + dest + i.to_u16())
+        b.board.mem[offset] = v
+        if b.board.fast || i & 1 == 1 { tick(mut b) }
+    }
+    let next = src.wrapping_add(16)
+    b.board.mem[0xff51] = (next >> 8).to_u8()
+    b.board.mem[0xff52] = next.to_u8()
+    b.board.mem[0xff53] = ((dest + 16) >> 8).to_u8() & 31
+    b.board.mem[0xff54] = (dest + 16).to_u8()
+    if b.board.mem[0xff55] == 0 || dest == 0x1ff0 {
+        b.board.mem[0xff55] = 0xff
+        b.board.hdma = false
+        b.board.transfer = false
+    } else {
+        b.board.mem[0xff55] -= 1
+        b.board.transfer = !b.board.hdma
+    }
+}
+
+priv fn cycle(mut bus: Bus) {
+    while bus.board.transfer { transfer_block(mut bus) }
+    tick(mut bus)
+}
+
+impl CpuBus for Bus {
+    fn read_cycle(mut bus: Bus, addr: u16) -> u8 {
+        let sample = addr == 0xff0f && bus.board.video.mode == 3 && bus.board.video.x < 158 && !bus.cart.color
+        let irq = bus.board.mem[0xff0f]
+        cycle(mut bus)
+        if sample { return (irq & 2) | (bus.board.mem[0xff0f] & 0xfd) | 0xe0 }
+        oam_conflict(mut bus, addr, .Read)
+        read_bus(bus, addr)
+    }
+    fn read_increment(mut bus: Bus, addr: u16) -> u8 {
+        cycle(mut bus)
+        oam_conflict(mut bus, addr, .ReadIncrement)
+        read_bus(bus, addr)
+    }
+    fn write_cycle(mut bus: Bus, addr: u16, value: u8) {
+        while bus.board.transfer { transfer_block(mut bus) }
+        let io = if !bus.cart.color && addr >= 0xff40 && addr <= 0xff4b {
+            PixelWrite { addr: addr.to_u64(), value }
+        } else { PixelWrite {} }
+        tick_devices(mut bus, io)
+        oam_conflict(mut bus, addr, .Write)
+        write_bus(mut bus, addr, value)
+    }
+    fn idle(mut bus: Bus) { cycle(mut bus) }
+    fn idle_increment(mut bus: Bus, addr: u16) {
+        cycle(mut bus)
+        oam_conflict(mut bus, addr, .Write)
+    }
+    fn pending(bus: Bus) -> u8 { bus.board.mem[0xffff] & bus.board.mem[0xff0f] & 0x1f }
+    fn interrupt_edge(bus: Bus, halted: bool) -> bool {
+        if bus.pending() != 0 { return true }
+        let s = bus.board
+        if !halted && s.mem[0xffff] & 4 != 0 && s.reload_phase == 1 { return true }
+        lcd_interrupt_edge(s, bus.cart.color, halted)
+    }
+    fn acknowledge(mut bus: Bus, mask: u8) { bus.board.mem[0xff0f] &= ~mask }
+    fn speed_armed(bus: Bus) -> bool { bus.cart.color && bus.board.mem[0xff4d] & 1 != 0 }
+    fn stop_clock(mut bus: Bus) -> bool {
+        let switch = bus.speed_armed()
+        if switch { cycle(mut bus) }
+        let slow_edge = switch && bus.board.mem[0xff07] & 7 == 4 && bus.board.divider & 1023 == 512
+        if slow_edge { bus.board.divider &= ~512u16 }
+        let sound_bit: u16 = if bus.board.fast { 8192 } else { 4096 }
+        if switch && bus.board.divider & (sound_bit * 2 - 1) == sound_bit { bus.board.divider &= ~sound_bit }
+        set_divider(mut bus.board, 0)
+        if switch {
+            // With no enabled interrupt, the CGB waits two full DIV wraps
+            // on the new clock. The timer and LCD keep their own phases.
+            bus.board.switch_delay = SWITCH_WAIT
+            bus.board.fast = !bus.board.fast
+            if bus.board.fast {
+                bus.board.video.align_next = bus.board.mem[0xff40] & 128 != 0
+                if bus.board.mem[0xff26] & 128 != 0 { bus.board.audio.length_delay = !bus.board.audio.length_delay }
+            }
+            bus.board.mem[0xff4d] = 0
+            return false
+        }
+        bus.board.keys == 0
+    }
+}

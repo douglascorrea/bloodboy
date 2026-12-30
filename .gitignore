@@ -1,0 +1,16 @@
+.local/
+.blood/
+*.gb
+*.gbc
+*.zip
+*.sav
+*.rtc
+*.state
+*.gb.*.png
+*.gbc.*.png
+*.zip.*.png
+.DS_Store
+/bloodboy
+*.o
+*.dylib
+/dist/

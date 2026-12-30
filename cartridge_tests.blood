@@ -1,0 +1,108 @@
+namespace bloodboy
+
+priv fn test_rom(id: u8, rom_size: u8, ram_size: u8) -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled(32768u64 << rom_size, 0)
+    data[0x147] = id
+    data[0x148] = rom_size
+    data[0x149] = ram_size
+    let sum = header_sum(data, 0)
+    data[0x14d] = sum
+    for n in 0u64..(data.len() / 16384) { data[n * 16384] = n.to_u8() }
+    data
+}
+
+test "ZIP decoding ignores macOS resource forks and verifies the one cartridge" {
+    let rom = test_rom(0, 0, 0)
+    let a = zip.Archive.new()
+    a.put("__MACOSX/._game.gb", [1u8, 2], .Stored)?
+    a.put("folder/Game.GB", rom, .Deflated)?
+    let compressed = zip.Archive.to_bytes(a)
+    let result = unpack_rom(compressed)?
+    assert result == rom
+    a.put("second.gb", rom, .Stored)?
+    assert (try unpack_rom(zip.Archive.to_bytes(a))) is .Err(.MultipleRoms)
+}
+
+test "MBC1 selects ROM and RAM independently in advanced mode" (seed: u64, mut t: std.Tape) {
+    let cart = cartridge(test_rom(3, 2, 3))?
+    let m = new_mapper(cart)
+    let lo = t.pick(32).to_u8()
+    let hi = t.pick(4).to_u8()
+    let v = t.pick(255).to_u8()
+    bank_register(cart, mut m, 0x2000, lo)
+    bank_register(cart, mut m, 0x4000, hi)
+    assert read_rom(cart, m, 0x4000) == (std.num.max(1u8, lo) & 7)
+    assert read_ram(cart, m, 0xa000) == 255
+    bank_register(cart, mut m, 0, 0x0a)
+    bank_register(cart, mut m, 0x6000, 1)
+    write_ram(cart, mut m, 0xa000, v)
+    assert read_ram(cart, m, 0xa000) == v
+    bank_register(cart, mut m, 0x4000, hi ^ 1)
+    assert read_ram(cart, m, 0xa000) == 255
+}
+
+test "MBC2 uses A8 to decode bank writes and mirrors 512 four-bit cells" (seed: u64, mut t: std.Tape) {
+    let cart = cartridge(test_rom(6, 1, 0))?
+    let m = new_mapper(cart)
+    let v = t.pick(256).to_u8()
+    let offset = t.pick(512).to_u16()
+    bank_register(cart, mut m, 0x2100, 2)
+    assert read_rom(cart, m, 0x4000) == 2
+    bank_register(cart, mut m, 0, 10)
+    write_ram(cart, mut m, 0xa000 + offset, v)
+    assert read_ram(cart, m, 0xbe00 + offset) == v | 0xf0
+}
+
+test "MBC3 day carry sticks, latch freezes reads, halt excludes elapsed time" {
+    let cart = cartridge(test_rom(0x10, 0, 3))?
+    let m = new_mapper(cart)
+    bank_register(cart, mut m, 0, 10)
+    bank_register(cart, mut m, 0x4000, 8)
+    m.rtc = Rtc { timestamp: 100, days: 511, hours: 23, minutes: 59, seconds: 59 }
+    bank_register(cart, mut m, 0x6000, 0)
+    bank_register(cart, mut m, 0x6000, 1)
+    sync_rtc(mut m.rtc, 101)
+    assert m.rtc.days == 0 && m.rtc.overflow
+    assert read_ram(cart, m, 0xa000) == 59
+    bank_register(cart, mut m, 0x6000, 0)
+    bank_register(cart, mut m, 0x6000, 1)
+    assert read_ram(cart, m, 0xa000) == 0
+    write_clock(mut m.rtc, 12, 0x40)
+    sync_rtc(mut m.rtc, 120)
+    assert m.rtc.seconds == 0 && !m.rtc.overflow
+}
+
+test "MBC5 exposes bank zero and a ninth ROM bank bit" {
+    let cart = cartridge(test_rom(0x1e, 0, 3))?
+    let m = new_mapper(cart)
+    bank_register(cart, mut m, 0x2000, 0)
+    assert read_rom(cart, m, 0x4000) == 0
+    bank_register(cart, mut m, 0x3000, 1)
+    assert m.bank == 256
+    bank_register(cart, mut m, 0x4000, 0x0a)
+    assert m.motor && m.select == 2
+}
+
+test "MBC3 bulk elapsed time agrees with one-second register carries for every writable bit" (seed: u64, mut t: std.Tape) {
+    let clock = Rtc {
+        seconds: t.pick(64).to_u8(), minutes: t.pick(64).to_u8(), hours: t.pick(32).to_u8(),
+        days: t.pick(512).to_u16(), overflow: t.pick(2) != 0,
+    }
+    let elapsed = t.pick(10000)
+    let expected = clock
+    for _ in 0..elapsed {
+        expected.seconds = (expected.seconds + 1) & 63
+        if expected.seconds != 60 { continue }
+        expected.seconds = 0
+        expected.minutes = (expected.minutes + 1) & 63
+        if expected.minutes != 60 { continue }
+        expected.minutes = 0
+        expected.hours = (expected.hours + 1) & 31
+        if expected.hours != 24 { continue }
+        expected.hours = 0
+        expected.days = (expected.days + 1) & 511
+        if expected.days == 0 { expected.overflow = true }
+    }
+    advance_seconds(mut clock, elapsed)
+    assert clock == expected
+}

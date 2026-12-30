@@ -1,0 +1,195 @@
+namespace bloodboy
+
+priv const STATE_VERSION: u32 = 0x42425901
+priv const STATE_LIMIT: u64 = 524288
+priv const HISTORY_SIZE: u64 = 180
+priv const HISTORY_STEP: u64 = 5
+
+priv fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    std.num.max(0i64, std.time.wall_ns() / 1000000000).to_u64()
+}
+
+priv fn state_bytes(m: Machine) -> Vec<u8> {
+    let raw = std.buf.new<u8>()
+    STATE_VERSION.pack(mut raw)
+    m.bus.cart.crc.pack(mut raw)
+    m.bus.cart.color.pack(mut raw)
+    m.cpu.pack(mut raw)
+    m.deadline.pack(mut raw)
+    m.bus.board.pack(mut raw)
+    let crc = std.hash.crc32(raw.view_of())
+    let bytes = Vec { items: move raw }
+    bytes.push_u32_le(crc)
+    bytes
+}
+
+priv fn valid_rtc(r: Rtc) -> bool {
+    r.seconds < 64 && r.minutes < 64 && r.hours < 32 && r.days < 512 && r.phase < CLOCK_HZ
+}
+
+priv fn valid_board(s: Board, cart: Cartridge, deadline: u64) -> bool {
+    if s.mem.len() != MEMORY_SIZE || s.mapper.ram.len() != cart.ram_size { return false }
+    if s.dots < deadline || s.dots - deadline > FRAME_DOTS || s.dots > std.u64.MAX / 2 { return false }
+    if !valid_rtc(s.mapper.rtc) || s.dma_pos > 161 || s.dma_source & 255 != 0
+        || s.serial_timer >= 512 || s.serial_bits > 7 || s.reload_phase > 2 || s.switch_delay > SWITCH_WAIT || (!cart.color && s.switch_delay > 0) { return false }
+    if s.mem[0xff68] & 64 != 0 || s.mem[0xff6a] & 64 != 0 { return false }
+    let v = s.video
+    if v.screen.len() != FRAME_BYTES || v.pixels.len() != FRAME_BYTES
+        || v.priority.len() != WIDTH || v.list.len() != 10 || v.objects.len() != WIDTH
+        || v.count > 10 || v.next_object > v.count || ((v.stall > 0 || v.object_ready) && v.next_object == 0)
+        || (v.mode != 3 && (v.stall != 0 || v.object_ready))
+        || v.mode > 3 || v.line >= 154 || v.dot >= 456 || v.x > WIDTH
+        || (v.mode == 3 && (v.dot < 80 || v.stall > 10))
+        || (v.line >= 144 && v.mode != 1 && !(v.line == 153 && v.dot >= 452 && v.mode == 0))
+        || v.fetcher.rows.len() != 3
+        || v.fetcher.pixel > 168 || v.fetcher.ticks > 200 || v.fetcher.warmup > 19
+        || v.fetcher.advance > 6 || v.fetcher.hold > 6 || v.fetcher.hold + v.fetcher.advance > 6
+        || (!cart.color && (v.dot % 4 != 0 || v.align_next)) { return false }
+    for sprite in v.list { if sprite.index >= 40 || sprite.dy >= 16 { return false } }
+    let a = s.audio
+    if a.voices.len() != 4 || a.sequencer >= 8 || a.sweep_freq > 2047 || a.sample_phase >= CLOCK_HZ
+        || a.dc_left < -4000000 || a.dc_left > 4000000 || a.dc_right < -4000000 || a.dc_right > 4000000 { return false }
+    for i in 0..4u64 {
+        let voice = a.voices[i]
+        if voice.phase >= (if i == 2 { 32u8 } else { 8u8 }) || voice.volume > 15 { return false }
+    }
+    true
+}
+
+priv struct Snapshot { cpu: Cpu, board: Board, deadline: u64 }
+
+// Decode into locals so a malformed state never partially replaces live hardware.
+priv fn read_state(cart: Cartridge, data: [u8]) -> Option<Snapshot> fails { bind.TooLarge, std.Malformed } {
+    if data.len() < 8 || data.len() > STATE_LIMIT { return .None }
+    let n = data.len() - 4
+    let bytes = data[0..n]
+    if std.hash.crc32(bytes) != std.bytes.load_u32_le(data, n) { return .None }
+    let r = bind.reader(bytes)?
+    let version: u32 = bind.Pack.unpack(bytes, mut r)?
+    let crc: u32 = bind.Pack.unpack(bytes, mut r)?
+    let color: bool = bind.Pack.unpack(bytes, mut r)?
+    if version != STATE_VERSION || crc != cart.crc || color != cart.color { return .None }
+    let cpu: Cpu = bind.Pack.unpack(bytes, mut r)?
+    let deadline: u64 = bind.Pack.unpack(bytes, mut r)?
+    let board: Board = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    if !valid_board(board, cart, deadline) || cpu.f & 15 != 0 { return .None }
+    .Some(Snapshot { cpu, deadline, board: move board })
+}
+
+priv fn install_state(mut m: Machine, move snapshot: Snapshot) {
+    m.deadline = snapshot.deadline
+    m.cpu = snapshot.cpu
+    m.bus.board = move snapshot.board
+    m.bus.samples.clear()
+    m.bus.serial.clear()
+    m.bus.wire = Wire {}
+    m.bus.board.mapper.dirty = true
+}
+
+priv fn restore(mut m: Machine, bytes: [u8]) -> bool {
+    let .Some(saved) = (read_state(m.bus.cart, bytes) ?? .None) else { return false }
+    install_state(mut m, move saved)
+    true
+}
+
+priv fn checkpoint(m: Machine, peer: [Machine]) -> Vec<u8> {
+    let bytes = state_bytes(m)
+    if !peer.is_empty() {
+        let at = bytes.len()
+        bytes.append_move(state_bytes(peer[0]))
+        bytes.push_u32_le(at.to_u32())
+    }
+    move bytes
+}
+
+priv fn resume_checkpoint(mut m: Machine, mut peer: Vec<Machine>, bytes: [u8]) -> bool {
+    if peer.is_empty() { return restore(mut m, bytes) }
+    if bytes.len() < 4 || bytes.len() > STATE_LIMIT * 2 + 4 { return false }
+    let n = bytes.len() - 4
+    let at = std.bytes.load_u32_le(bytes, n).to_u64()
+    if at > n { return false }
+    let .Some(a) = (read_state(m.bus.cart, bytes[0..at]) ?? .None) else { return false }
+    let .Some(b) = (read_state(peer[0].bus.cart, bytes[at..n]) ?? .None) else { return false }
+    if a.deadline != b.deadline { return false }
+    install_state(mut m, move a)
+    install_state(mut peer[0], move b)
+    true
+}
+
+priv fn slot_path(path: str, slot: u64, peer: [Machine]) -> str {
+    if peer.is_empty() { return "$path.slot$slot.state" }
+    "$path.link-${peer[0].bus.cart.crc}.slot$slot.state"
+}
+
+priv fn save_slot(m: Machine, peer: [Machine], path: str, slot: u64) -> bool needs { std.sys.Fs } {
+    let bytes = checkpoint(m, peer)
+    (try std.sys.Fs.write_atomic(slot_path(path, slot, peer), bytes)).is_ok()
+}
+
+priv fn load_slot(mut m: Machine, mut peer: Vec<Machine>, path: str, slot: u64) -> bool needs { std.sys.Fs } {
+    let name = slot_path(path, slot, peer)
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded(name, STATE_LIMIT * 2 + 4) else { return false }
+    resume_checkpoint(mut m, mut peer, raw)
+}
+
+priv fn save_rtc(rtc: Rtc, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.buf.new<u8>()
+    rtc.pack(mut raw)
+    std.sys.Fs.write_atomic("$path.rtc", raw.view_of())?
+}
+
+priv fn decode_rtc(raw: [u8]) -> Option<Rtc> fails { bind.TooLarge, std.Malformed } {
+    let r = bind.reader(raw)?
+    let rtc: Rtc = bind.Pack.unpack(raw, mut r)?
+    bind.finished(raw, r)?
+    if valid_rtc(rtc) { .Some(rtc) } else { .None }
+}
+
+priv fn read_battery(mut m: Machine, path: str, now: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !m.bus.cart.battery { return true }
+    let size = m.bus.cart.ram_size
+    if size != 0 && std.sys.Fs.exists("$path.sav")? {
+        let data = std.sys.Fs.read_regular_bounded("$path.sav", size)?
+        if data.len() != size { return false }
+        m.bus.board.mapper.ram = std.bytes.Bytes.into_vec(move data)
+    }
+    if m.bus.cart.timer {
+        if std.sys.Fs.exists("$path.rtc")? {
+            let raw = std.sys.Fs.read_regular_bounded("$path.rtc", 128)?
+            let .Some(clock) = (decode_rtc(raw) ?? .None) else { return false }
+            m.bus.board.mapper.rtc = clock
+        }
+        sync_rtc(mut m.bus.board.mapper.rtc, now)
+    }
+    true
+}
+
+priv fn flush_battery(mut m: Machine, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !m.bus.cart.battery { return }
+    if m.bus.board.mapper.dirty && m.bus.cart.ram_size != 0 {
+        std.sys.Fs.write_atomic("$path.sav", m.bus.board.mapper.ram)?
+    }
+    if m.bus.cart.timer { save_rtc(m.bus.board.mapper.rtc, path)? }
+    m.bus.board.mapper.dirty = false
+}
+
+priv struct History {
+    states: std.VecDeque<Vec<u8>>
+    countdown: u64 = 0
+}
+
+priv fn new_history() -> History { History { states: std.VecDeque.new<Vec<u8>>() } }
+
+priv fn remember(mut history: History, m: Machine, peer: [Machine]) {
+    if history.countdown != 0 { history.countdown -= 1; return }
+    if history.states.len() == HISTORY_SIZE { let _ = history.states.pop_front() }
+    history.states.push_back(checkpoint(m, peer))
+    history.countdown = HISTORY_STEP - 1
+}
+
+priv fn rewind(mut history: History, mut m: Machine, mut peer: Vec<Machine>) -> bool {
+    let .Some(bytes) = history.states.pop_back() else { return false }
+    history.countdown = 0
+    resume_checkpoint(mut m, mut peer, bytes)
+}

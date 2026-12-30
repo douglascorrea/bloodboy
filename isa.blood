@@ -1,0 +1,130 @@
+namespace bloodboy
+
+// Bits 7..6 select a block, 5..3 the row (y), and 2..0 the column (z).
+// Bits 5..4 select a pair (p). The extra high bit selects the CB page.
+// Only the generated match runs on the emulated CPU's hot path.
+@deriver(bloodboy.derive_decoder)
+priv trait Decoder {
+    fn decode(index: u64) -> Self
+}
+
+@derive(Copy, Eq, Show, Decoder)
+priv enum Instruction {
+    Nop, Stop, Halt, Lock, Prefix
+    StoreSp, AddSp, OffsetSp, SetSp, JumpHl, Reti, Di, Ei
+    Relative { cond: u8 }
+    Jump { cond: u8 }
+    Call { cond: u8 }
+    Return { cond: u8 }
+    Restart { vector: u8 }
+    Push { pair: u8 }
+    Pop { pair: u8 }
+    LoadPair { pair: u8 }
+    AddHl { pair: u8 }
+    IncPair { pair: u8 }
+    DecPair { pair: u8 }
+    StoreIndirect { pair: u8 }
+    LoadIndirect { pair: u8 }
+    Inc { reg: u8 }
+    Dec { reg: u8 }
+    Immediate { reg: u8 }
+    Accumulator { op: u8 }
+    Load { dst: u8, src: u8 }
+    Alu { op: u8, src: u8 }
+    AluImmediate { op: u8 }
+    StoreHigh, LoadHigh, StoreC, LoadC, StoreAddress, LoadAddress
+    Rotate { op: u8, reg: u8 }
+    Bit { bit: u8, reg: u8 }
+    Reset { bit: u8, reg: u8 }
+    Set { bit: u8, reg: u8 }
+}
+
+priv fn opcode_expr(mut b: std.meta.Builder, target: std.meta.Def, code: u64) -> std.meta.Expr {
+    let row = (code >> 3) & 7
+    let col = code & 7
+    let y = std.meta.uint_lit(mut b, row)
+    let z = std.meta.uint_lit(mut b, col)
+    let p = std.meta.uint_lit(mut b, row >> 1)
+    let cc = std.meta.uint_lit(mut b, row & 3)
+    let even = row & 1 == 0
+    match code >> 6 {
+        0 => match col {
+            0 => match row {
+                0 => quote { $target.Nop {} }
+                1 => quote { $target.StoreSp {} }
+                2 => quote { $target.Stop {} }
+                3 => quote { $target.Relative { cond: 4 } }
+                _ => quote { $target.Relative { cond: $cc } }
+            }
+            1 if even => quote { $target.LoadPair { pair: $p } }
+            1 => quote { $target.AddHl { pair: $p } }
+            2 if even => quote { $target.StoreIndirect { pair: $p } }
+            2 => quote { $target.LoadIndirect { pair: $p } }
+            3 if even => quote { $target.IncPair { pair: $p } }
+            3 => quote { $target.DecPair { pair: $p } }
+            4 => quote { $target.Inc { reg: $y } }
+            5 => quote { $target.Dec { reg: $y } }
+            6 => quote { $target.Immediate { reg: $y } }
+            _ => quote { $target.Accumulator { op: $y } }
+        }
+        1 if code == 0x76 => quote { $target.Halt {} }
+        1 => quote { $target.Load { dst: $y, src: $z } }
+        2 => quote { $target.Alu { op: $y, src: $z } }
+        3 => match col {
+            0 if row < 4 => quote { $target.Return { cond: $cc } }
+            0 if row == 4 => quote { $target.StoreHigh {} }
+            0 if row == 5 => quote { $target.AddSp {} }
+            0 if row == 6 => quote { $target.LoadHigh {} }
+            0 => quote { $target.OffsetSp {} }
+            1 if even => quote { $target.Pop { pair: $p } }
+            1 if row == 1 => quote { $target.Return { cond: 4 } }
+            1 if row == 3 => quote { $target.Reti {} }
+            1 if row == 5 => quote { $target.JumpHl {} }
+            1 => quote { $target.SetSp {} }
+            2 if row < 4 => quote { $target.Jump { cond: $cc } }
+            2 if row == 4 => quote { $target.StoreC {} }
+            2 if row == 5 => quote { $target.StoreAddress {} }
+            2 if row == 6 => quote { $target.LoadC {} }
+            2 => quote { $target.LoadAddress {} }
+            3 if row == 0 => quote { $target.Jump { cond: 4 } }
+            3 if row == 1 => quote { $target.Prefix {} }
+            3 if row == 6 => quote { $target.Di {} }
+            3 if row == 7 => quote { $target.Ei {} }
+            4 if row < 4 => quote { $target.Call { cond: $cc } }
+            5 if even => quote { $target.Push { pair: $p } }
+            5 if row == 1 => quote { $target.Call { cond: 4 } }
+            6 => quote { $target.AluImmediate { op: $y } }
+            7 => {
+                let addr = std.meta.uint_lit(mut b, row * 8)
+                quote { $target.Restart { vector: $addr } }
+            }
+            _ => quote { $target.Lock {} }
+        }
+        4 => quote { $target.Rotate { op: $y, reg: $z } }
+        5 => quote { $target.Bit { bit: $y, reg: $z } }
+        6 => quote { $target.Reset { bit: $y, reg: $z } }
+        _ => quote { $target.Set { bit: $y, reg: $z } }
+    }
+}
+
+@budget(max_steps: 5000000)
+priv fn derive_decoder(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    if !(info.shape is std.meta.DefShape.Enum { linear: false, .. }) {
+        fail std.meta.Refused { field: "", reason: "Decoder requires an instruction enum" }
+    }
+    let b = std.meta.builder(s)
+    let arms: Vec<std.meta.MatchArm> = Vec.with_capacity(513)
+    for code in 0..512u64 {
+        let pat = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: code })
+        let instruction = opcode_expr(mut b, s.target, code)
+        arms.push(std.meta.arm(mut b, pat, instruction))
+    }
+    let other = std.meta.push_pat(mut b, std.meta.PatNode.Wildcard)
+    let target = s.target
+    let lock = quote { $target.Lock {} }
+    arms.push(std.meta.arm(mut b, other, lock))
+    let code = std.meta.param(mut b, 0)
+    let body = std.meta.match_expr(mut b, code, arms)
+    std.meta.emit_one(b, "decode", .Default, body)
+}

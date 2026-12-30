@@ -1,0 +1,89 @@
+namespace bloodboy
+
+// OpenAL is only a sink. All synthesis and stereo mixing run on the emulated clock.
+@derive(Copy)
+@repr(transparent)
+priv struct AudioDevice { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct AudioContext { priv raw: u64 }
+
+priv extern service Output {
+    fn open(@ptr name: Option<[u8]>) -> Option<AudioDevice> = "alcOpenDevice"
+    fn close(device: AudioDevice) -> u8 = "alcCloseDevice"
+    fn create(device: AudioDevice, @ptr attrs: Option<[i32]>) -> Option<AudioContext> = "alcCreateContext"
+    fn current(context: Option<AudioContext>) -> u8 = "alcMakeContextCurrent"
+    fn destroy(context: AudioContext) = "alcDestroyContext"
+    fn error() -> i32 = "alGetError"
+    fn sources(n: i32, mut source: u32) = "alGenSources"
+    fn delete_sources(n: i32, @ptr sources: [u32]) = "alDeleteSources"
+    fn buffers(n: i32, @ptr mut ids: [u32]) = "alGenBuffers"
+    fn delete_buffers(n: i32, @ptr ids: [u32]) = "alDeleteBuffers"
+    fn get(source: u32, param: i32, mut result: i32) = "alGetSourcei"
+    fn queue(source: u32, count: i32, @ptr ids: [u32]) = "alSourceQueueBuffers"
+    fn unqueue(source: u32, count: i32, mut id: u32) = "alSourceUnqueueBuffers"
+    fn data(id: u32, format: i32, @ptr pcm: [i16], size: i32, hz: i32) = "alBufferData"
+    fn play(source: u32) = "alSourcePlay"
+    fn stop(source: u32) = "alSourceStop"
+}
+
+priv const BUFFER_COUNT: u64 = 6
+
+priv struct Speaker {
+    device: Option<AudioDevice> = .None
+    context: Option<AudioContext> = .None
+    source: u32 = 0
+    ids: Vec<u32> = []
+    free: Vec<u32> = []
+}
+
+priv fn close_speaker(mut out: Speaker) needs { Output } {
+    if out.source != 0 {
+        Output.stop(out.source)
+        Output.delete_sources(1, [out.source])
+        if !out.ids.is_empty() { Output.delete_buffers(out.ids.len().to_i32(), out.ids) }
+    }
+    if out.context is .Some(context) {
+        let _ = Output.current(.None)
+        Output.destroy(context)
+    }
+    if out.device is .Some(device) { let _ = Output.close(device) }
+    out = Speaker {}
+}
+
+priv fn open_speaker(mut out: Speaker) -> bool needs { Output } {
+    if out.source != 0 { return true }
+    let .Some(device) = Output.open(.None) else { return false }
+    out.device = .Some(device)
+    let .Some(context) = Output.create(device, .None) else { close_speaker(mut out); return false }
+    out.context = .Some(context)
+    if Output.current(out.context) == 0 { close_speaker(mut out); return false }
+    Output.sources(1, mut out.source)
+    out.ids = Vec.filled(BUFFER_COUNT, 0)
+    Output.buffers(BUFFER_COUNT.to_i32(), mut out.ids)
+    if Output.error() != 0 || out.source == 0 { close_speaker(mut out); return false }
+    out.free = out.ids.clone()
+    true
+}
+
+priv fn play_audio(mut out: Speaker, pcm: [i16]) -> bool needs { Output } {
+    if out.source == 0 || pcm.is_empty() { return false }
+    let ready: i32 = 0
+    Output.get(out.source, 0x1016, mut ready)
+    while ready > 0 {
+        let id: u32 = 0
+        Output.unqueue(out.source, 1, mut id)
+        if Output.error() != 0 { return false }
+        out.free.push(id)
+        ready -= 1
+    }
+    if out.free.is_empty() { return true }
+    let id = out.free.pop() ?? 0
+    Output.data(id, 0x1103, pcm, (pcm.len() * 2).to_i32(), SAMPLE_RATE.to_i32())
+    Output.queue(out.source, 1, [id])
+    let state: i32 = 0
+    Output.get(out.source, 0x1010, mut state)
+    if state != 0x1012 && out.free.len() <= BUFFER_COUNT - 3 { Output.play(out.source) }
+    Output.error() == 0
+}

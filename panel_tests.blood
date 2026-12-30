@@ -1,0 +1,121 @@
+namespace bloodboy
+
+priv fn key_event(kind: u32, code: i32, mods: u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods, a: code, b: code, t_ns: 1 }
+}
+
+test "keyboard chords, auto-repeat, quick taps and focus loss preserve the intended buttons" (seed: u64, mut t: std.Tape) {
+    let p = Panel { title: "Input", color: false, palette: 0, lcd: ui.ImageId.none() }
+    let keys: [i32; 8] = [63235, 63234, 63232, 63233, 120, 122, 32, 13]
+    let mask = t.pick(256).to_u8()
+    for i in 0..8u64 {
+        if mask & (1u8 << i.to_u8()) == 0 { continue }
+        let kind = if i == 4 || i == 5 { ui.engine.EV_TEXT } else { ui.engine.EV_KEY }
+        assert keyboard(mut p, key_event(kind, keys[i], 0))
+    }
+    assert p.buttons == mask.to_u16()
+    for key in keys { assert keyboard(mut p, key_event(ui.engine.EV_KEY_UP, key, 0)) }
+    assert p.buttons == 0 && p.tapped == mask.to_u16()
+    assert keyboard(mut p, key_event(ui.engine.EV_KEY, 9, 0))
+    assert keyboard(mut p, key_event(ui.engine.EV_KEY, 127, 0))
+    assert p.turbo && p.back
+    let _ = keyboard(mut p, key_event(ui.engine.EV_BLUR, 0, 0))
+    assert p.buttons == 0 && p.pointer == 0 && p.tapped == 0 && !p.turbo && !p.back
+    assert keyboard(mut p, key_event(ui.engine.EV_KEY, 115, 1))
+    assert keyboard(mut p, key_event(ui.engine.EV_KEY, 115, ui.engine.MOD_REPEAT | 1))
+    assert p.commands.len() == 1 && p.commands[0] == .Save
+}
+
+test "native panel routes a held A, release outside, quick Start and pause" {
+    let p = Panel { title: "Input", color: false, palette: 0, lcd: ui.ImageId.none(), boot: BOOT_FRAMES }
+    let scene = ui.Scene.open<Action>(180, WINDOW_W, WINDOW_H)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, draw_panel)
+    let body = ui.key("shell").child("body")
+    let pad = body.child("controls")
+    let .Some(a) = scene.rect_of(pad.child("ab").child("A").child("key")) else { assert false; return }
+    let x = a.x + a.w * 0.5
+    let y = a.y + a.h * 0.5
+    scene.input_with(mut p, .Down { x, y }, draw_panel, panel_on)
+    assert p.pointer == 16
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, draw_panel)
+    scene.input_with(mut p, .Up { x: 10.0, y: 10.0 }, draw_panel, panel_on)
+    assert p.pointer == 0 && p.tapped == 16
+    clear_keys(mut p)
+    let .Some(start) = scene.rect_of(pad.child("menu").child("START").child("button")) else { assert false; return }
+    let sx = start.x + start.w * 0.5
+    let sy = start.y + start.h * 0.5
+    scene.input_with(mut p, .Down { x: sx, y: sy }, draw_panel, panel_on)
+    scene.input_with(mut p, .Up { x: sx, y: sy }, draw_panel, panel_on)
+    assert p.pointer == 0 && p.tapped == 128
+    let .Some(pause) = scene.rect_of(body.child("tools").child("time").child("pause")) else { assert false; return }
+    let px = pause.x + pause.w * 0.5
+    let py = pause.y + pause.h * 0.5
+    scene.input_with(mut p, .Down { x: px, y: py }, draw_panel, panel_on)
+    scene.input_with(mut p, .Up { x: px, y: py }, draw_panel, panel_on)
+    assert p.commands.len() == 1 && p.commands[0] == .Pause
+}
+
+test "command line input periods combine and end on the exclusive boundary" {
+    let .Some(opts) = parse_options(["game.zip", "--headless", "20", "--press", "5:3:16", "--press", "6:4:1"]) else {
+        assert false
+        return
+    }
+    assert input_at(opts.presses, 4) == 0
+    assert input_at(opts.presses, 5) == 16
+    assert input_at(opts.presses, 6) == 17 && input_at(opts.presses, 7) == 17
+    assert input_at(opts.presses, 8) == 1 && input_at(opts.presses, 10) == 0
+    assert parse_options(["a.gb", "--headless", "0"]).is_none()
+    assert parse_options(["a.gb", "--headless", "4", "--press", "1:1:256"]).is_none()
+    assert parse_options(["a.gb", "--headless", "4", "--png", "a.gb"]).is_none()
+    assert parse_options(["--palette", "4"]).is_none()
+    assert parse_options(["game.gb", "--peek", "ff80"]).is_none()
+    assert parse_options(["game.gb", "--headless", "1", "--peek", "10000"]).is_none()
+    let .Some(check) = parse_options(["game.gb", "--headless", "1", "--peek", "0xFF80", "--peek", "FF82"]) else { assert false; return }
+    assert check.peek.len() == 2 && check.peek[0] == 0xff80 && check.peek[1] == 0xff82
+    assert parse_options(["a.gb", "--headless", "20", "--press2", "1:1:16"]).is_none()
+    assert parse_options(["a.gb", "--headless", "20", "--frames", "20"]).is_none()
+    assert readable([27u8, 0, 255, 10, 65]) == "\\x1B\\x00\\xFF\nA"
+}
+
+test "linked controls route pointer and keyboard events to separate controllers" {
+    let p = Panel { title: "Game 1", title2: "Game 2", color: false, palette: 0, linked: true, lcd: ui.ImageId.none() }
+    let scene = ui.Scene.open<Action>(360, TWIN_W, WINDOW_H)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, draw_panel)
+    let pair = ui.key("shell").child("body").child("pair")
+    let pad = pair.child("player2").child("controls")
+    let .Some(b) = scene.rect_of(pad.child("ab").child("B").child("key")) else { assert false; return }
+    let x = b.x + b.w * 0.5
+    let y = b.y + b.h * 0.5
+    scene.input_with(mut p, .Down { x, y }, draw_panel, panel_on)
+    assert p.pointer == 0x2000
+    assert keyboard(mut p, key_event(ui.engine.EV_KEY, 63234, 0))
+    assert keyboard(mut p, key_event(ui.engine.EV_TEXT, 104, 0))
+    assert keyboard(mut p, key_event(ui.engine.EV_TEXT, 115, 0))
+    assert p.buttons == 0x1802 && p.commands.is_empty()
+    scene.input_with(mut p, .Up { x, y }, draw_panel, panel_on)
+    assert p.pointer == 0 && p.tapped == 0x3802
+    assert keyboard(mut p, key_event(ui.engine.EV_TEXT, 63, 0))
+    assert p.commands.len() == 1 && p.commands[0] == .Help
+}
+
+test "screen only keeps individual LCDs centered and makes pause visible without moving them" {
+    let p = Panel { title: "One", color: false, palette: 0, lcd: ui.ImageId.none(), focus: true, boot: BOOT_FRAMES }
+    let host = ui.FakeShell {}
+    let scene = ui.Scene.open<Action>(180, WINDOW_W, WINDOW_H)
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, draw_panel)
+    let group = ui.key("shell").child("focus")
+    let screen = group.child("displays").child("lcd")
+    let .Some(before) = scene.rect_of(screen) else { assert false; return }
+    assert before.w == 480.0 && before.h == 432.0
+    assert before.x == 60.0 && before.y == 188.0
+    p.paused = true
+    scene.invalidate()
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, draw_panel)
+    let .Some(after) = scene.rect_of(screen) else { assert false; return }
+    let .Some(badge) = scene.rect_of(group.child("status").child("badge")) else { assert false; return }
+    assert after.x == before.x && after.y == before.y
+    assert badge.y >= after.y + after.h && badge.y + badge.h <= WINDOW_H
+    assert panel_status(p) == "PAUSED"
+}

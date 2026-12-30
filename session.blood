@@ -1,0 +1,380 @@
+namespace bloodboy
+
+priv const FRAME_NS: u64 = FRAME_DOTS * 1000000000 / CLOCK_HZ
+
+priv struct Session {
+    path: str
+    m: Machine
+    peer: Vec<Machine> = []
+    peer_path: str = ""
+    panel: Panel
+    texture: Texture
+    history: History
+    speaker: Speaker = Speaker {}
+    presented: u64 = 0
+    frame_index: u64 = 0
+    now: u64 = 0
+    next: u64 = 0
+    last_save: u64 = 0
+    scale: u64 = 0
+    dirty: bool = true
+    step_once: bool = false
+}
+
+priv fn choose_file(title: str) -> Option<str> needs { ui.desktop.Host } {
+    let options = ui.desktop.OpenFileOptions {
+        title: .Some(title.clone()),
+        prompt: .Some("Play"), allowed_extensions: ["gb", "gbc", "zip"],
+    }
+    let .Some(files) = (ui.desktop.open_files(options) ?? .None) else { return .None }
+    files.get_cloned(0)
+}
+
+priv fn open_game(path: str, force_dmg: bool, save_path: str) -> Machine needs { std.sys.Fs, std.sys.Clock } fails { LoadError } {
+    let cart = load_cartridge(path)?
+    if force_dmg { cart.color = false }
+    let m = power_on(move cart)
+    if !(read_battery(mut m, save_path, wall_seconds()) ?? false) { fail .BadSave }
+    m
+}
+
+priv fn notice(mut s: Session, move message: str) {
+    s.panel.notice = move message
+    s.panel.notice_until = s.now + 2200000000
+    s.dirty = true
+}
+
+priv fn battery(mut s: Session) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    s.last_save = s.now
+    let left = (try flush_battery(mut s.m, s.path)).is_ok()
+    let right = s.peer.is_empty() || (try flush_battery(mut s.peer[0], s.peer_path)).is_ok()
+    if !left || !right {
+        let path = if !left { s.path } else { s.peer_path }
+        std.sys.Stdio.eprintln("Could not write battery RAM or clock for $path")
+        notice(mut s, "Battery save failed")
+        return false
+    }
+    true
+}
+
+priv fn enable_output(mut s: Session) needs { Output, std.sys.Stdio } {
+    if s.panel.muted || s.speaker.source != 0 { return }
+    if !open_speaker(mut s.speaker) {
+        s.panel.muted = true
+        notice(mut s, "Audio unavailable")
+        std.sys.Stdio.eprintln("OpenAL could not open a playback device")
+    }
+}
+
+priv fn attach(mut s: Session, path: str, dmg: bool, sh: ui.Window)
+    needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } fails { LoadError } {
+    let name = "$path.p2"
+    let partner = open_game(path, dmg, name)?
+    partner.deadline = s.m.deadline
+    partner.bus.board.dots = s.m.deadline
+    join_panel(mut s.panel, partner.bus.cart)
+    s.peer.push(move partner)
+    s.peer_path = move name
+    s.history = new_history()
+    s.dirty = true
+    let _ = sh.set_title("Bloodboy  —  ${s.panel.title}  ↔  ${s.panel.title2}")
+}
+
+priv fn detach(mut s: Session, mut sh: ui.Window) needs { ui.WindowHost } {
+    if s.peer.is_empty() { return }
+    s.peer.clear()
+    s.peer_path = ""
+    s.m.bus.wire = Wire {}
+    s.panel.linked = false
+    s.history = new_history()
+    let _ = sh.set_title("Bloodboy  —  ${s.panel.title}")
+    let _ = sh.set_min_size(564.0, 664.0)
+    sh.set_logical_size(WINDOW_W.to_u32(), WINDOW_H.to_u32())
+    s.dirty = true
+}
+
+priv fn toggle_link(mut s: Session, mut sh: ui.Window, dmg: bool)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.desktop.Host, ui.WindowHost } {
+    clear_keys(mut s.panel)
+    if !s.peer.is_empty() {
+        if battery(mut s) { detach(mut s, mut sh); notice(mut s, "Link disconnected") }
+        return
+    }
+    let .Some(path) = choose_file("Choose a cartridge for player two") else { return }
+    attach(mut s, path, dmg, sh) catch {
+        err => { std.sys.Stdio.eprintln(load_message(err)); notice(mut s, load_notice(err)); return }
+    }
+    let _ = sh.set_min_size(1136.0, 664.0)
+    sh.set_logical_size(TWIN_W.to_u32(), WINDOW_H.to_u32())
+    notice(mut s, "Link connected")
+}
+
+priv fn swap_game(mut s: Session, mut sh: ui.Window, opts: Options)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.desktop.Host, ui.WindowHost, Output } {
+    clear_keys(mut s.panel)
+    let .Some(path) = choose_file("Choose a Game Boy cartridge") else { return }
+    if !battery(mut s) { return }
+    let game = open_game(path, opts.dmg, path) catch {
+        err => {
+            let reason = load_message(err)
+            std.sys.Stdio.eprintln(reason)
+            notice(mut s, load_notice(err))
+            return
+        }
+    }
+    detach(mut s, mut sh)
+    let replacement = panel_for(game.bus.cart, opts)
+    replacement.lcd = s.panel.lcd
+    replacement.muted = s.panel.muted
+    replacement.palette = s.panel.palette
+    let _ = sh.set_title("Bloodboy  —  ${replacement.title}")
+    close_speaker(mut s.speaker)
+    s.panel = move replacement
+    s.path = move path
+    s.m = move game
+    s.frame_index = 0
+    s.history = new_history()
+    s.next = 0
+    s.dirty = true
+}
+
+priv fn command(mut s: Session, action: Action, mut sh: ui.Window, opts: Options)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.desktop.Host, ui.WindowHost, Output } {
+    s.dirty = true
+    let slot = s.panel.slot
+    match action {
+        .Open => swap_game(mut s, mut sh, opts)
+        .Link => toggle_link(mut s, mut sh, opts.dmg)
+        .Reset => {
+            reset(mut s.m)
+            if !s.peer.is_empty() { reset(mut s.peer[0]) }
+            clear_keys(mut s.panel)
+            s.panel.boot = if opts.skip_boot { BOOT_FRAMES } else { 0 }
+            s.panel.help = false
+            s.panel.paused = false
+            s.panel.notice = ""
+            s.frame_index = 0
+            s.history = new_history()
+            close_speaker(mut s.speaker)
+        }
+        .Palette => {
+            if s.panel.color && (!s.panel.linked || s.panel.color2) { notice(mut s, "Native color"); return }
+            s.panel.palette = (s.panel.palette + 1) % 4
+        }
+        .Mute => {
+            s.panel.muted = !s.panel.muted
+            if s.panel.muted { close_speaker(mut s.speaker) }
+            else { enable_output(mut s) }
+        }
+        .Pause => {
+            s.panel.help = false
+            s.panel.paused = !s.panel.paused
+            s.panel.notice = ""
+            clear_keys(mut s.panel)
+        }
+        .Help => {
+            clear_keys(mut s.panel)
+            s.panel.help = !s.panel.help
+            s.panel.notice = ""
+        }
+        .Focus => { s.panel.focus = !s.panel.focus; s.panel.help = false }
+        .Slot => { s.panel.slot = slot % 3 + 1; notice(mut s, "Slot ${s.panel.slot}") }
+        .Save => {
+            if s.panel.boot < BOOT_FRAMES { notice(mut s, "Wait for startup"); return }
+            let ok = save_slot(s.m, s.peer, s.path, slot)
+            notice(mut s, if ok { "Saved to slot $slot" } else { "Save failed" })
+        }
+        .Load => {
+            if load_slot(mut s.m, mut s.peer, s.path, slot) {
+                s.history = new_history()
+                s.panel.boot = BOOT_FRAMES
+                clear_keys(mut s.panel)
+                close_speaker(mut s.speaker)
+                notice(mut s, "Loaded slot $slot")
+            } else { notice(mut s, "Slot $slot empty or incompatible") }
+        }
+        .Capture => {
+            let path = "${s.path}.${std.time.wall_ns()}.png"
+            let ok = if s.panel.boot < BOOT_FRAMES {
+                screenshot(path, s.texture.logo, false, s.panel.palette)
+            } else {
+                capture(path, s.m, s.peer, s.panel.palette)
+            }
+            notice(mut s, if ok { "Screenshot saved" } else { "Screenshot failed" })
+        }
+        .Step => {
+            s.panel.paused = true
+            s.panel.help = false
+            s.step_once = true
+        }
+        .Pad | .Back | .Turbo | .Fullscreen => {}
+    }
+}
+
+priv fn advance(mut s: Session, opts: Options) needs { Output, std.sys.Stdio } {
+    let keys = s.panel.buttons | s.panel.pointer | s.panel.tapped
+    if s.panel.help || (s.panel.paused && !s.step_once && !s.panel.back) { return }
+    let single = s.step_once
+    s.step_once = false
+    s.panel.tapped = 0
+    s.dirty = true
+    if s.panel.boot < BOOT_FRAMES {
+        if keys & 0x8080 != 0 { s.panel.boot = BOOT_FRAMES }
+        else { s.panel.boot += 1 }
+        if s.panel.boot < BOOT_FRAMES { return }
+    }
+    if s.panel.back {
+        if !rewind(mut s.history, mut s.m, mut s.peer) && s.panel.notice.is_empty() { notice(mut s, "Start of history") }
+        return
+    }
+    let speed: u64 = if s.panel.turbo && !single { 3 } else { 1 }
+    for _ in 0..speed {
+        remember(mut s.history, s.m, s.peer)
+        let primary = keys.to_u8() | input_at(opts.presses, s.frame_index)
+        let other = (keys >> 8).to_u8() | input_at(opts.presses2, s.frame_index)
+        play_frame(mut s.m, mut s.peer, primary, other)
+        s.frame_index += 1
+        if s.m.cpu.locked || (!s.peer.is_empty() && s.peer[0].cpu.locked) {
+            s.panel.paused = true
+            notice(mut s, "CPU locked • Reset to restart")
+            return
+        }
+    }
+    if speed == 1 && !s.panel.muted && !single {
+        enable_output(mut s)
+        if !s.peer.is_empty() { mix_link(mut s.m.bus.samples, s.peer[0].bus.samples) }
+        if !s.panel.muted && !s.m.bus.samples.is_empty() && !play_audio(mut s.speaker, s.m.bus.samples) {
+            close_speaker(mut s.speaker)
+            s.panel.muted = true
+            notice(mut s, "Audio device stopped")
+            std.sys.Stdio.eprintln("Audio playback failed")
+        }
+    }
+}
+
+priv fn date_clock(mut clock: Rtc, now: u64, idle: bool) {
+    if idle { sync_rtc(mut clock, now) }
+    else { clock.timestamp = now }
+}
+
+priv fn due_to_save(m: Machine, elapsed: u64) -> bool {
+    m.bus.cart.battery && elapsed > 2000000000 && (m.bus.board.mapper.dirty || (m.bus.cart.timer && elapsed > 60000000000))
+}
+
+priv fn update_session(mut s: Session, opts: Options, mut sh: ui.Window)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.desktop.Host, ui.WindowHost, Output } {
+    if !s.panel.commands.is_empty() {
+        let commands = std.mem.take(mut s.panel.commands)
+        for action in commands { command(mut s, action, mut sh, opts) }
+    }
+    if s.now >= s.panel.notice_until && !s.panel.notice.is_empty() { s.panel.notice = ""; s.dirty = true }
+    if s.m.bus.cart.timer || (!s.peer.is_empty() && s.peer[0].bus.cart.timer) {
+        let now = wall_seconds()
+        let idle = s.panel.help || s.panel.paused || s.panel.boot < BOOT_FRAMES || s.now > s.next + 1000000000
+        if s.m.bus.cart.timer { date_clock(mut s.m.bus.board.mapper.rtc, now, idle) }
+        if !s.peer.is_empty() && s.peer[0].bus.cart.timer { date_clock(mut s.peer[0].bus.board.mapper.rtc, now, idle) }
+    }
+    let elapsed = s.now - s.last_save
+    if due_to_save(s.m, elapsed) || (!s.peer.is_empty() && due_to_save(s.peer[0], elapsed)) {
+        let _ = battery(mut s)
+    }
+    // Catch up after a slow presentation, without spending seconds replaying
+    // missed frames after a window drag, file dialog or machine sleep.
+    if s.now > s.next + 4 * FRAME_NS { s.next = s.now }
+    while s.next <= s.now {
+        advance(mut s, opts)
+        s.next += FRAME_NS
+        s.presented += 1
+        if opts.frames != 0 && s.presented >= opts.frames { break }
+    }
+}
+
+priv fn present_game(mut s: Session, mut scene: ui.Scene<Action>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let vw = scene.slab.v.vw
+    let vh = scene.slab.v.vh
+    let backing = sh.pixel_size()
+    let ratio = if vw >= 1.0 { std.num.max(1u64, (backing.w.to_f32() / vw + 0.5).to_u64()) } else { 1u64 }
+    let scale = std.num.min(12u64, scale_for(s.panel, vw, vh) * ratio)
+    if s.dirty || s.scale != scale {
+        if !upload_screens(mut sh, mut s.panel, mut s.texture, s.m, s.peer, scale) { return false }
+        s.scale = scale
+        s.dirty = false
+        scene.invalidate()
+    }
+    let kind = scene.step_host_with(s.panel, mut sh, draw_panel)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut scene, kind, scene.wants_frame())
+    }
+    true
+}
+
+priv fn run_native(opts: Options) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Output } {
+    let width = if opts.link.is_empty() { WINDOW_W } else { TWIN_W }
+    let min = if opts.link.is_empty() { 564.0f32 } else { 1136.0f32 }
+    let sh = ui.Window.open(width, WINDOW_H, "Bloodboy", .Light, .Standard { min_w_pt: min, min_h_pt: 664.0 })
+    if !sh.is_open() { std.sys.Stdio.eprintln("Could not open Blood's native window"); return 2 }
+    defer sh.close()
+    let path = opts.path.clone()
+    let prompt = "Choose a Game Boy cartridge"
+    let machine = loop {
+        if opts.path.is_empty() {
+            let .Some(file) = choose_file(prompt) else { return 0 }
+            path = move file
+        }
+        let game = open_game(path, opts.dmg, path) catch {
+            err => {
+                prompt = load_message(err)
+                std.sys.Stdio.eprintln(prompt)
+                if !opts.path.is_empty() { return 2 }
+                continue
+            }
+        }
+        break move game
+    }
+    let panel = panel_for(machine.bus.cart, opts)
+    let _ = sh.set_title("Bloodboy  —  ${panel.title}")
+    use_font(mut sh)
+    let scene = ui.Scene.open<Action>(360, width, WINDOW_H)
+    let s = Session { path: move path, panel: move panel, m: move machine, texture: texture(), history: new_history() }
+    if !opts.link.is_empty() {
+        attach(mut s, opts.link, opts.dmg, sh) catch {
+            err => { std.sys.Stdio.eprintln(load_message(err)); return 2 }
+        }
+    }
+    defer close_speaker(mut s.speaker)
+    let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let timer = std.time.Timer.start()
+    let result: u8 = 0
+    let running = true
+    while running {
+        let now = timer.elapsed_ns()
+        let wait_ms = if s.next > now { (s.next - now + 999999) / 1000000 } else { 0u64 }
+        let n = sh.poll_window(wait_ms, mut events.view_of_mut(), mut scene, ui.OutlineText { advance: 8.5 })
+        for i in 0..n {
+            let ev = events.get(i)
+            if keyboard(mut s.panel, ev) { s.dirty = true; continue }
+            if !sh.route_event_with(ev, mut scene, mut s.panel, draw_panel, panel_on) {
+                running = false
+                break
+            }
+        }
+        if !running { break }
+        s.now = timer.elapsed_ns()
+        update_session(mut s, opts, mut sh)
+        if !present_game(mut s, mut scene, mut sh) {
+            std.sys.Stdio.eprintln("The native LCD texture could not be uploaded")
+            result = 2
+            break
+        }
+        if opts.frames > 0 && s.presented >= opts.frames {
+            if !opts.png.is_empty() && !sh.screenshot(opts.png) { result = 2 }
+            std.sys.Stdio.eprintln(diagnostics(s.m, opts.peek))
+            if !s.peer.is_empty() { std.sys.Stdio.eprintln(diagnostics(s.peer[0], opts.peek)) }
+            if s.m.cpu.locked || (!s.peer.is_empty() && s.peer[0].cpu.locked) { result = 1 }
+            break
+        }
+    }
+    if !battery(mut s) { return 2 }
+    result
+}

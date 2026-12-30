@@ -1,0 +1,247 @@
+namespace bloodboy
+
+priv const SWITCH_WAIT: u16 = 32768
+
+// Only emulated, mutable hardware goes into a state file. Cartridge bytes,
+// host audio queues, input events and the serial log belong to the session.
+@derive(bind.Pack)
+priv struct Board {
+    mem: Vec<u8>
+    mapper: Mapper
+    video: Video
+    audio: Audio
+    divider: u16 = 0xabc8
+    reload_phase: u8 = 0
+    keys: u8 = 0
+    serial_bits: u8 = 0
+    serial_byte: u8 = 0
+    serial_timer: u16 = 0x1cc
+    dma_source: u16 = 0
+    dma_pos: u16 = 161
+    dma_start: u8 = 0
+    hdma: bool = false
+    transfer: bool = false
+    fast: bool = false
+    switch_delay: u16 = 0
+    dots: u64 = 0
+}
+
+priv struct Bus {
+    cart: Cartridge
+    board: Board
+    samples: Vec<i16>
+    serial: Vec<u8> = []
+    wire: Wire = Wire {}
+}
+
+priv struct Machine {
+    cpu: Cpu
+    bus: Bus
+    deadline: u64 = 0
+}
+
+priv fn boot_cpu(cart: Cartridge) -> Cpu {
+    if cart.color { return Cpu { a: 0x11, f: 0x80, c: 0, d: 0xff, e: 0x56, h: 0, l: 0x0d } }
+    Cpu { f: if cart.rom[0x14d] == 0 { 0x80 } else { 0xb0 } }
+}
+
+// Work RAM and high RAM are not cleared by a DMG power cycle. A fixed
+// sequence gives programs a nonuniform starting pattern and repeatable runs.
+priv fn power_ram(mut mem: Vec<u8>, begin: u64, end: u64) {
+    let noise = begin.to_u32() ^ 0x70224
+    for i in begin..end {
+        noise ^= noise << 13
+        noise ^= noise >> 17
+        noise ^= noise << 5
+        mem[i] = noise.to_u8()
+    }
+}
+
+// Some cartridges read the DMG's handoff tiles. Expand the current
+// cartridge's own 4-bit rows to double size in VRAM, independent of the
+// original Blood startup screen that the host displays during boot.
+priv fn handoff_tiles(mut mem: Vec<u8>, rom: [u8]) {
+    for row in 0..96u64 {
+        let byte = rom[0x104 + row / 2]
+        let bits = if row & 1 == 0 { byte >> 4 } else { byte & 15 }
+        let wide: u8 = 0
+        for bit in 0..4u64 {
+            if bits & (1u8 << bit.to_u8()) != 0 { wide |= 3u8 << (bit.to_u8() * 2) }
+        }
+        mem[0x8010 + row * 4] = wide
+        mem[0x8012 + row * 4] = wide
+    }
+    let registered: [u8; 8] = [0x3c, 0x42, 0xb9, 0xa5, 0xb9, 0xa5, 0x42, 0x3c]
+    for y in 0..8u64 { mem[0x8190 + y * 2] = registered[y] }
+    for x in 0..12u64 {
+        mem[0x9904 + x] = x.to_u8() + 1
+        mem[0x9924 + x] = x.to_u8() + 13
+    }
+    mem[0x9910] = 25
+}
+
+priv fn boot_board(cart: Cartridge) -> Board {
+    let mem: Vec<u8> = Vec.filled(MEMORY_SIZE, 0)
+    power_ram(mut mem, 0xc000, 0xe000)
+    power_ram(mut mem, 0xff80, 0xffff)
+    if cart.color { power_ram(mut mem, 0x12000, BG_PALETTE) }
+    else { handoff_tiles(mut mem, cart.rom) }
+    mem[0xff00] = 0xcf
+    mem[0xff0f] = 0xe1
+    mem[0xff11] = 0x80
+    mem[0xff12] = 0xf3
+    mem[0xff13] = 0xc1
+    mem[0xff14] = 7
+    mem[0xff24] = 0x77
+    mem[0xff25] = 0xf3
+    mem[0xff26] = 0x80
+    mem[0xff40] = 0x91
+    mem[0xff41] = 0x85
+    mem[0xff46] = 0xff
+    mem[0xff47] = 0xfc
+    mem[0xff48] = 0xff
+    mem[0xff49] = 0xff
+    mem[0xff55] = 0xff
+    for i in BG_PALETTE..MEMORY_SIZE { mem[i] = 0xff }
+    let audio = new_audio()
+    audio.voices[0] = Voice { active: true, length: 1, timer: 252 }
+    let video = new_video()
+    video.handoff = !cart.color
+    video.mode = 1
+    video.line = 153
+    video.dot = if cart.color { 400 } else { 392 }
+    Board {
+        mem: move mem, mapper: new_mapper(cart), video: move video, audio: move audio,
+        divider: if cart.color { 0x1ea0 } else { 0xabc8 },
+    }
+}
+
+priv fn power_on(move cart: Cartridge) -> Machine {
+    let cpu = boot_cpu(cart)
+    let board = boot_board(cart)
+    Machine { cpu, bus: Bus { cart: move cart, board: move board, samples: Vec.with_capacity(1800) } }
+}
+
+priv fn reset(mut m: Machine) {
+    let board = boot_board(m.bus.cart)
+    std.mem.swap(mut board.mapper.ram, mut m.bus.board.mapper.ram)
+    board.mapper.rtc = m.bus.board.mapper.rtc
+    board.mapper.dirty = m.bus.board.mapper.dirty
+    m.bus.board = move board
+    m.cpu = boot_cpu(m.bus.cart)
+    m.deadline = 0
+    m.bus.samples.clear()
+    m.bus.serial.clear()
+    m.bus.wire = Wire {}
+}
+
+priv fn update_joypad(mut s: Board, select: u8) {
+    let old = s.mem[0xff00]
+    let value = 0xcfu8 | (select & 0x30)
+    if select & 0x10 == 0 { value &= ~(s.keys & 15) }
+    if select & 0x20 == 0 { value &= ~(s.keys >> 4) }
+    if old & ~value & 15 != 0 { s.mem[0xff0f] |= 0x10 }
+    s.mem[0xff00] = value
+}
+
+// Bits 0..7: right, left, up, down, A, B, Select, Start.
+priv fn set_keys(mut m: Machine, keys: u8) {
+    if m.bus.board.keys == keys { return }
+    let sel = m.bus.board.mem[0xff00]
+    if keys & ~m.bus.board.keys != 0 { m.cpu.stopped = false }
+    m.bus.board.keys = keys
+    update_joypad(mut m.bus.board, sel)
+}
+
+priv fn timer_input(divider: u16, tac: u8) -> bool {
+    let masks: [u16; 4] = [512, 8, 32, 128]
+    tac & 4 != 0 && divider & masks[(tac & 3).to_u64()] != 0
+}
+
+priv fn increment_timer(mut s: Board) {
+    let value = s.mem[0xff05].wrapping_add(1)
+    s.mem[0xff05] = value
+    if value == 0 { s.reload_phase = 1 }
+}
+
+priv fn set_divider(mut s: Board, value: u16) {
+    let old = s.divider
+    s.divider = value
+    let tac = s.mem[0xff07]
+    if timer_input(old, tac) && !timer_input(value, tac) { increment_timer(mut s) }
+    let mask: u16 = if s.fast { 8192 } else { 4096 }
+    if old & ~value & mask != 0 {
+        if s.fast && s.audio.length_delay { s.audio.clock_due = true }
+        else { frame_sequencer(mut s.audio, mut s.mem) }
+    }
+}
+
+priv fn tick_timer(mut s: Board) {
+    if s.audio.clock_due {
+        s.audio.clock_due = false
+        frame_sequencer(mut s.audio, mut s.mem)
+    }
+    if s.reload_phase == 1 {
+        let v = s.mem[0xff06]
+        s.mem[0xff05] = v
+        s.mem[0xff0f] |= 4
+        s.reload_phase = 2
+    } else { s.reload_phase = 0 }
+    let next = s.divider.wrapping_add(4)
+    set_divider(mut s, next)
+}
+
+priv fn write_timer(mut s: Board, addr: u64, value: u8, color: bool) {
+    match addr {
+        0xff04 => set_divider(mut s, 0)
+        0xff05 => {
+            if s.reload_phase != 2 { s.mem[addr] = value; s.reload_phase = 0 }
+        }
+        0xff06 => {
+            s.mem[addr] = value
+            if s.reload_phase == 2 { s.mem[0xff05] = value }
+        }
+        _ => {
+            let old = s.mem[addr]
+            s.mem[addr] = value & 7
+            if timer_input(s.divider, old) && !timer_input(s.divider, value)
+                && (!color || value & 4 != 0) {
+                increment_timer(mut s)
+                // The edge induced by a TAC write precedes the next fetch.
+                if s.reload_phase == 1 { s.mem[0xff0f] |= 4 }
+            }
+        }
+    }
+}
+
+// STOP suspends the oscillator. Advance just the host scheduling clock
+// until an input edge wakes the CPU, including when a cable peer is running.
+priv fn run_step(mut m: Machine) {
+    if m.bus.board.switch_delay != 0 {
+        if m.bus.pending() == 0 {
+            tick(mut m.bus)
+            m.bus.board.switch_delay -= 1
+            return
+        }
+        if m.cpu.ime && m.cpu.prefetched.is_some() {
+            // If dispatch interrupts STOP, stack the next instruction
+            // after the padding byte. While already asleep the CPU must
+            // do a fresh acknowledge sequence.
+            m.cpu.pc = m.cpu.pc.wrapping_add(1)
+            if m.bus.board.switch_delay < SWITCH_WAIT { m.cpu.prefetched = .None }
+        }
+        m.bus.board.switch_delay = 0
+    }
+    if m.cpu.stopped {
+        if m.bus.cart.timer { tick_rtc(mut m.bus.board.mapper.rtc, m.deadline - m.bus.board.dots) }
+        m.bus.board.dots = m.deadline
+        return
+    }
+    step(mut m.cpu, mut m.bus)
+}
+
+priv fn frame(mut m: Machine) {
+    m.bus.samples.clear()
+    m.deadline += FRAME_DOTS
+    while m.bus.board.dots < m.deadline { run_step(mut m) }
+}

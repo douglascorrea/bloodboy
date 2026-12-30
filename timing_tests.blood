@@ -1,0 +1,129 @@
+namespace bloodboy
+
+test "EI followed by HALT stacks the address of HALT if an interrupt was requested" {
+    let c = Cpu {}
+    let b = test_bus()
+    b.irq = 3
+    b.mem[0x100] = 0xfb
+    b.mem[0x101] = 0x76
+    b.mem[0x102] = 0x04
+    b.mem[0x40] = 0xc9
+    step(mut c, mut b)
+    step(mut c, mut b)
+    assert c.halt_bug && c.ime
+    step(mut c, mut b)
+    assert c.pc == 0x40 && !c.halt_bug && b.irq == 2
+    step(mut c, mut b)
+    assert c.pc == 0x101
+    step(mut c, mut b)
+    step(mut c, mut b)
+    step(mut c, mut b)
+    assert c.b == 2 && c.pc == 0x103
+}
+
+test "a frame has one HBlank interrupt per visible line, including the VBlank wrap" {
+    let m = test_machine()?
+    write_bus(mut m.bus, 0xff41, 8)
+    write_bus(mut m.bus, 0xff0f, 0)
+    let count: u64 = 0
+    for _ in 0..(FRAME_DOTS / 4) {
+        tick(mut m.bus)
+        if m.bus.board.mem[0xff0f] & 2 != 0 {
+            assert m.bus.board.video.line == count
+            count += 1
+            write_bus(mut m.bus, 0xff0f, 0)
+        }
+    }
+    assert count == HEIGHT
+}
+
+test "the last VBlank line compares LY 153 before the first LY zero coincidence" {
+    let m = test_machine()?
+    m.bus.board.video.line = 152
+    m.bus.board.video.dot = 448
+    m.bus.board.mem[0xff44] = 152
+    write_bus(mut m.bus, 0xff45, 153)
+    tick(mut m.bus)
+    assert read_bus(m.bus, 0xff44) == 153 && read_bus(m.bus, 0xff41) & 4 == 0
+    tick(mut m.bus)
+    assert read_bus(m.bus, 0xff44) == 0 && read_bus(m.bus, 0xff41) & 4 == 4
+    write_bus(mut m.bus, 0xff45, 0)
+    tick(mut m.bus)
+    assert read_bus(m.bus, 0xff41) & 4 == 0
+    tick(mut m.bus)
+    assert read_bus(m.bus, 0xff41) & 4 == 4
+}
+
+test "fine scroll changes HBlank sampling for an active CPU and a halted CPU" (seed: u64, mut t: std.Tape) {
+    let m = test_machine()?
+    let scx = t.pick(256).to_u8()
+    write_bus(mut m.bus, 0xff40, 0)
+    write_bus(mut m.bus, 0xff43, scx)
+    write_bus(mut m.bus, 0xff41, 8)
+    write_bus(mut m.bus, 0xffff, 2)
+    write_bus(mut m.bus, 0xff40, 0x91)
+    for _ in 0..114u64 { tick(mut m.bus) }
+    write_bus(mut m.bus, 0xff0f, 0)
+    let skip = (scx & 7).to_u64()
+    let active = 62 + (skip + 1) / 4
+    let halted = 62 + (skip + 3) / 4
+    for i in 0..66u64 {
+        assert m.bus.interrupt_edge(false) == (i >= active)
+        assert m.bus.interrupt_edge(true) == (i >= halted)
+        tick(mut m.bus)
+    }
+}
+
+test "a Color state captured mid-switch restores the latched opcode and both clock phases" {
+    let m = test_machine()?
+    m.bus.cart.color = true
+    reset(mut m)
+    m.bus.cart.rom[0x100] = 0x10
+    m.bus.cart.rom[0x101] = 0x04
+    m.bus.cart.rom[0x102] = 0x18
+    m.bus.cart.rom[0x103] = 0xfe
+    write_bus(mut m.bus, 0xff4d, 1)
+    run_step(mut m)
+    assert m.bus.board.fast && m.bus.board.switch_delay == SWITCH_WAIT
+    assert m.cpu.prefetched == .Some(4)
+    m.bus.cart.rom[0x101] = 0x05
+    for _ in 0..20u64 { run_step(mut m) }
+    assert m.bus.board.switch_delay == SWITCH_WAIT - 20
+    assert m.bus.board.video.dot % 2 == 1
+    let snapshot = state_bytes(m)
+    frame(mut m)
+    assert m.bus.board.switch_delay == 0 && m.cpu.b == 1
+    let cpu = m.cpu
+    let timer = m.bus.board.divider
+    let dot = m.bus.board.video.dot
+    let samples = m.bus.samples.clone()
+    assert restore(mut m, snapshot)
+    frame(mut m)
+    assert m.cpu == cpu && m.bus.board.divider == timer
+    assert m.bus.board.video.dot == dot && m.bus.samples == samples
+}
+
+test "an interrupt sampled before HBlank remains pending through interrupt entry" (seed: u64, mut t: std.Tape) {
+    let m = test_machine()?
+    m.bus.cart.color = t.pick(2) != 0
+    m.bus.board.fast = m.bus.cart.color && t.pick(2) != 0
+    write_bus(mut m.bus, 0xff40, 0)
+    write_bus(mut m.bus, 0xff43, t.pick(8).to_u8())
+    write_bus(mut m.bus, 0xff4b, 160 + t.pick(10).to_u8())
+    write_bus(mut m.bus, 0xfe00, 16)
+    write_bus(mut m.bus, 0xfe01, 164 + t.pick(5).to_u8())
+    write_bus(mut m.bus, 0xff41, 8)
+    write_bus(mut m.bus, 0xff0f, 0)
+    write_bus(mut m.bus, 0xffff, 2)
+    write_bus(mut m.bus, 0xff40, if t.pick(2) == 0 { 0x93 } else { 0xb3 })
+    for _ in 0..200u64 {
+        if m.bus.interrupt_edge(false) {
+            m.cpu.ime = true
+            step(mut m.cpu, mut m.bus)
+            assert m.cpu.pc == 0x48
+            return
+        }
+        tick(mut m.bus)
+    }
+    assert false
+}

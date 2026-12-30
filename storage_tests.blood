@@ -1,0 +1,87 @@
+namespace bloodboy
+
+priv fn test_machine() -> Machine fails { LoadError } {
+    let rom = test_rom(0x10, 0, 3)
+    // Spin in a stable jump loop without touching device registers.
+    rom[0x100] = 0x18
+    rom[0x101] = 0xfe
+    power_on(cartridge(move rom)?)
+}
+
+test "state restores subsequent CPU video and audio output exactly" {
+    let m = test_machine()?
+    write_bus(mut m.bus, 0xff12, 0xb2)
+    write_bus(mut m.bus, 0xff14, 0x82)
+    frame(mut m)
+    let saved = state_bytes(m)
+    frame(mut m)
+    let after = m.cpu
+    let pixels = m.bus.board.video.screen.clone()
+    let audio = m.bus.samples.clone()
+    assert audio.len() > 1500
+    m.cpu.b ^= 56
+    assert restore(mut m, saved)
+    frame(mut m)
+    assert m.cpu == after
+    assert m.bus.board.video.screen == pixels
+    assert m.bus.samples == audio
+}
+
+test "a corrupt or foreign state cannot partially replace memory" (seed: u64, mut t: std.Tape) {
+    let m = test_machine()?
+    let saved = state_bytes(m)
+    let i = t.pick(saved.len())
+    let bit = 1u8 << t.pick(8).to_u8()
+    saved[i] ^= bit
+    m.cpu.a = 93
+    assert !restore(mut m, saved)
+    assert m.cpu.a == 93
+    saved[i] ^= bit
+    m.bus.cart.crc ^= 1
+    assert !restore(mut m, saved)
+    assert m.cpu.a == 93
+}
+
+test "battery RAM survives reset and a new cartridge session with a running clock" {
+    provide { std.sys.MemFs } {
+        let m = test_machine()?
+        assert read_battery(mut m, "pocket.gb", 300)?
+        write_bus(mut m.bus, 0, 10)
+        write_bus(mut m.bus, 0xa002, 123)
+        reset(mut m)
+        assert m.bus.board.mapper.ram[2] == 123
+        flush_battery(mut m, "pocket.gb")?
+        let other = test_machine()?
+        assert read_battery(mut other, "pocket.gb", 443)?
+        assert other.bus.board.mapper.ram[2] == 123
+        assert other.bus.board.mapper.rtc.seconds == 23
+        assert other.bus.board.mapper.rtc.minutes == 2
+        let peer: Vec<Machine> = []
+        assert save_slot(other, peer, "pocket.gb", 2)
+        other.cpu.l = 0x42
+        assert !load_slot(mut other, mut peer, "pocket.gb", 3)
+        assert load_slot(mut other, mut peer, "pocket.gb", 2)
+        assert other.cpu.l == m.cpu.l
+    }
+}
+
+test "rewind pops snapshots in reverse and resumes on a new timeline" {
+    let m = test_machine()?
+    let h = new_history()
+    let peer: Vec<Machine> = []
+    for i in 0..12u64 {
+        m.cpu.b = i.to_u8()
+        remember(mut h, m, peer)
+    }
+    assert rewind(mut h, mut m, mut peer)
+    assert m.cpu.b == 10
+    assert rewind(mut h, mut m, mut peer)
+    assert m.cpu.b == 5
+    m.cpu.b = 99
+    remember(mut h, m, peer)
+    assert rewind(mut h, mut m, mut peer)
+    assert m.cpu.b == 99
+    assert rewind(mut h, mut m, mut peer)
+    assert m.cpu.b == 0
+    assert !rewind(mut h, mut m, mut peer)
+}

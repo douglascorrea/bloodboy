@@ -1,0 +1,159 @@
+namespace bloodboy
+
+priv const MAX_ROM: u64 = 8 * 1024 * 1024
+priv const MAX_FILE: u64 = 32 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+priv enum Controller { Plain, Mbc1, Mbc1M, Mbc2, Mbc3, Mbc30, Mbc5 }
+
+priv struct Cartridge {
+    rom: Vec<u8>
+    title: str
+    controller: Controller
+    crc: u32
+    ram_size: u64
+    battery: bool
+    timer: bool
+    rumble: bool
+    color: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum LoadError {
+    Unreadable, BadSave, InvalidArchive, NoRom, MultipleRoms, InvalidSize, InvalidHeader
+    Unsupported { id: u8 }
+}
+
+priv fn load_message(error: LoadError) -> str {
+    match error {
+        .BadSave => "Unreadable or incompatible battery save. The existing save was preserved."
+        .Unreadable => "Can't read this file. Check the path and file size."
+        .InvalidArchive => "Invalid, damaged or unsupported ZIP archive."
+        .NoRom => "No .gb or .gbc cartridge found in this ZIP."
+        .MultipleRoms => "Open a ZIP with one cartridge, or select a single ROM."
+        .InvalidSize => "Incomplete cartridge or unsupported ROM size."
+        .InvalidHeader => "Invalid Game Boy cartridge header."
+        .Unsupported { id } => "Unsupported cartridge controller (type $id)."
+    }
+}
+
+// Compact enough for the status strip at the minimum window size.
+priv fn load_notice(error: LoadError) -> str {
+    match error {
+        .BadSave => "Incompatible battery save"
+        .Unreadable => "Cannot read cartridge"
+        .InvalidArchive => "Invalid ZIP archive"
+        .NoRom => "No cartridge in ZIP"
+        .MultipleRoms => "Multiple cartridges in ZIP"
+        .InvalidSize => "Unsupported cartridge size"
+        .InvalidHeader => "Invalid cartridge header"
+        .Unsupported { id } => "Unsupported mapper $id"
+    }
+}
+
+priv fn unpack_rom(bytes: [u8]) -> Vec<u8> fails { LoadError } {
+    let limits = zip.Options {
+        max_entries: 512, max_archive_bytes: MAX_FILE, max_entry_bytes: MAX_FILE,
+        max_inflated_bytes: 2 * MAX_FILE, max_inflate_bytes: MAX_ROM,
+    }
+    let archive = zip.Archive.from_bytes_with(bytes, limits) catch {
+        _ => { fail LoadError.InvalidArchive }
+    }
+    let chosen: Option<u64> = .None
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let name = std.text.ascii_lower_str(entries[i].path)
+        if name.starts_with("__macosx/") || name.starts_with("._") || name.contains("/._") { continue }
+        if name.ends_with(".gb") || name.ends_with(".gbc") {
+            if chosen.is_some() { fail .MultipleRoms }
+            if entries[i].uncompressed_size > MAX_ROM { fail .InvalidSize }
+            chosen = .Some(i)
+        }
+    }
+    let .Some(index) = chosen else { fail .NoRom }
+    archive.bytes_at(index, limits) catch { _ => { fail LoadError.InvalidArchive } }
+}
+
+priv fn load_cartridge(path: str) -> Cartridge needs { std.sys.Fs } fails { LoadError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE) catch {
+        _ => { fail LoadError.Unreadable }
+    }
+    if std.text.ascii_lower_str(path).ends_with(".zip") || (bytes.len() >= 4 && std.bytes.load_u32_le(bytes, 0) == 0x04034b50) {
+        let rom = unpack_rom(bytes)?
+        return cartridge(move rom)?
+    }
+    cartridge(std.bytes.Bytes.into_vec(move bytes))?
+}
+
+@overflow(wrap)
+priv fn header_sum(rom: [u8], base: u64) -> u8 {
+    let sum: u8 = 0
+    for i in 0x134u64..0x14d { sum -= rom[base + i] + 1 }
+    sum
+}
+
+priv fn multicart(rom: [u8]) -> bool {
+    if rom.len() != 0x100000 { return false }
+    for n in 1u64..4 {
+        let bank = n * 0x40000
+        if header_sum(rom, bank) != rom[bank + 0x14d] { continue }
+        let same = for i in 0x104u64..0x134 {
+            if rom[i] != rom[bank + i] { break false }
+        } else { true }
+        if same { return true }
+    }
+    false
+}
+
+priv fn cartridge(move rom: Vec<u8>) -> Cartridge fails { LoadError } {
+    if rom.len() < 32768 || rom.len() > MAX_ROM || rom.len() % 16384 != 0 { fail .InvalidSize }
+    let size = rom[0x148]
+    let banks: u64 = match size {
+        0x52 => 72
+        0x53 => 80
+        0x54 => 96
+        _ if size <= 8 => 2u64 << size
+        _ => { fail .InvalidSize }
+    }
+    if rom.len() < banks * 16384 { fail .InvalidSize }
+    if header_sum(rom, 0) != rom[0x14d] { fail .InvalidHeader }
+    let id = rom[0x147]
+    let ram_size: u64 = if id == 5 || id == 6 { 512 } else {
+        match rom[0x149] {
+            0 => 0
+            1 => 2048
+            2 => 8192
+            3 => 32768
+            4 => 131072
+            5 => 65536
+            _ => { fail .InvalidHeader }
+        }
+    }
+    let controller: Controller = match id {
+        0 | 8 | 9 => .Plain
+        1 | 2 | 3 => if multicart(rom) { .Mbc1M } else { .Mbc1 }
+        5 | 6 => .Mbc2
+        0x0f | 0x10 | 0x11 | 0x12 | 0x13 => if banks > 128 || ram_size > 32768 { .Mbc30 } else { .Mbc3 }
+        0x19 | 0x1a | 0x1b | 0x1c | 0x1d | 0x1e => .Mbc5
+        _ => { fail .Unsupported { id } }
+    }
+    let battery = match id {
+        3 | 6 | 9 | 0x0f | 0x10 | 0x13 | 0x1b | 0x1e => true
+        _ => false
+    }
+    let color = rom[0x143] & 0x80 != 0
+    let end: u64 = if color { 0x143 } else { 0x144 }
+    let name = std.bytes.Bytes.new()
+    for i in 0x134u64..end {
+        let ch = rom[i]
+        if ch < 32 || ch > 126 { break }
+        name.push_byte(ch)
+    }
+    let title = (name.to_str() ?? "").trim()
+    let crc = std.hash.crc32(rom)
+    Cartridge {
+        rom: move rom, title: if title.is_empty() { "Untitled" } else { title },
+        controller, crc, ram_size, battery, timer: id == 15 || id == 16,
+        rumble: id >= 0x1c && id <= 0x1e, color,
+    }
+}
