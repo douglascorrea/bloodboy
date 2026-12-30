@@ -14,7 +14,14 @@ suite=$(cd "$1" && pwd)
 command -v ffmpeg >/dev/null || { echo "PNG comparisons require ffmpeg" >&2; exit 2; }
 temp=$(mktemp -d "${TMPDIR:-/tmp}/bloodboy.XXXXXXXX")
 trap 'rm -rf "$temp"' EXIT
-if (( $# == 2 )); then "$bin" --vectors "$2"; fi
+if (( $# == 2 )); then
+    vectors=$("$bin" --vectors "$2")
+    echo "$vectors"
+    [[ $vectors == "500000 instruction vectors, 0 failed" ]] || {
+        echo "Expected the complete pinned SM83 v1 dataset" >&2
+        exit 1
+    }
+fi
 
 run_game() {
     local rom=$1 frames=$2
@@ -24,7 +31,9 @@ run_game() {
 }
 
 rgba() {
-    ffmpeg -nostdin -v error -i "$1" -frames:v 1 -pix_fmt rgba -f rawvideo -
+    # A reference must be a single LCD image. Never follow a media playlist.
+    ffmpeg -nostdin -v error -protocol_whitelist pipe -f png_pipe -c:v png \
+        -max_pixels 23040 -i pipe:0 -frames:v 1 -pix_fmt rgba -f rawvideo - <"$1"
 }
 
 images=0

@@ -50,7 +50,7 @@ priv fn battery(mut s: Session) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let right = s.peer.is_empty() || (try flush_battery(mut s.peer[0], s.peer_path)).is_ok()
     if !left || !right {
         let path = if !left { s.path } else { s.peer_path }
-        std.sys.Stdio.eprintln("Could not write battery RAM or clock for $path")
+        std.sys.Stdio.eprintln("Could not write battery RAM or clock for ${diagnostic_label(path)}")
         notice(mut s, "Battery save failed")
         return false
     }

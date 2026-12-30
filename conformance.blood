@@ -1,6 +1,9 @@
 namespace bloodboy
 
 // Optional standalone test entry point. No third-party ROMs or vectors are bundled.
+// The largest file in the pinned sm83/v1 dataset is under 512 KiB.
+priv const VECTOR_FILE_LIMIT: u64 = 1024 * 1024
+
 @derive(Copy, Eq, Show)
 priv enum BusEvent { Read { addr: u16, value: u8 }, Write { addr: u16, value: u8 }, Idle }
 
@@ -27,14 +30,18 @@ impl CpuBus for TraceBus {
 }
 
 priv fn cpu_from_json(o: std.json.Cursor) -> Cpu fails { std.json.Bad } {
+    let ime = o.field("ime")?.as_u64()?
+    let ei = o.u64_or("ei", 0)?
+    if ime > 1 || ei > 1 {
+        fail std.json.Bad { at: o.offset(), expected: "interrupt flag 0 or 1", found: .Number }
+    }
     Cpu {
-        a: o.field("a")?.as_u64()?.to_u8(), f: o.field("f")?.as_u64()?.to_u8(),
-        b: o.field("b")?.as_u64()?.to_u8(), c: o.field("c")?.as_u64()?.to_u8(),
-        d: o.field("d")?.as_u64()?.to_u8(), e: o.field("e")?.as_u64()?.to_u8(),
-        h: o.field("h")?.as_u64()?.to_u8(), l: o.field("l")?.as_u64()?.to_u8(),
-        pc: o.field("pc")?.as_u64()?.to_u16(), sp: o.field("sp")?.as_u64()?.to_u16(),
-        ime: o.field("ime")?.as_u64()? == 1,
-        enable_next: o.u64_or("ei", 0)? == 1,
+        a: o.field("a")?.decode<u8>()?, f: o.field("f")?.decode<u8>()?,
+        b: o.field("b")?.decode<u8>()?, c: o.field("c")?.decode<u8>()?,
+        d: o.field("d")?.decode<u8>()?, e: o.field("e")?.decode<u8>()?,
+        h: o.field("h")?.decode<u8>()?, l: o.field("l")?.decode<u8>()?,
+        pc: o.field("pc")?.decode<u16>()?, sp: o.field("sp")?.decode<u16>()?,
+        ime: ime == 1, enable_next: ei == 1,
     }
 }
 
@@ -44,7 +51,8 @@ priv fn check_vector(mut bus: TraceBus, row: std.json.Cursor) -> str fails { std
     let cpu = cpu_from_json(initial)?
     let before = initial.field("ram")?
     while before.next_elem()? is .Some(cell) {
-        bus.mem[cell.index(0)?.as_u64()?] = cell.index(1)?.as_u64()?.to_u8()
+        let addr = cell.index(0)?.decode<u16>()?
+        bus.mem[addr.to_u64()] = cell.index(1)?.decode<u8>()?
     }
     let opcode = bus.mem[cpu.pc.to_u64()]
     bus.events.clear()
@@ -57,8 +65,8 @@ priv fn check_vector(mut bus: TraceBus, row: std.json.Cursor) -> str fails { std
     if cpu != want { return "expected $want, got $cpu" }
     let after = expected.field("ram")?
     while after.next_elem()? is .Some(cell) {
-        let addr = cell.index(0)?.as_u64()?
-        if bus.mem[addr] != cell.index(1)?.as_u64()? { return "memory at $addr" }
+        let addr = cell.index(0)?.decode<u16>()?
+        if bus.mem[addr.to_u64()] != cell.index(1)?.decode<u8>()? { return "memory at $addr" }
     }
     let cycles = row.field("cycles")?
     let n: u64 = 0
@@ -67,8 +75,11 @@ priv fn check_vector(mut bus: TraceBus, row: std.json.Cursor) -> str fails { std
         if (cpu.stopped || cpu.halted) && n >= 1 && pins == "---" { continue }
         if n >= bus.events.len() { return "missing cycle $n" }
         let event: BusEvent = if pins == "---" { .Idle } else {
-            let addr = cycle.index(0)?.as_u64()?.to_u16()
-            let value = cycle.index(1)?.as_u64()?.to_u8()
+            if pins != "r-m" && pins != "-wm" {
+                fail std.json.Bad { at: cycle.offset(), expected: "SM83 bus pins", found: .Str }
+            }
+            let addr = cycle.index(0)?.decode<u16>()?
+            let value = cycle.index(1)?.decode<u8>()?
             if pins == "r-m" { .Read { addr, value } } else { .Write { addr, value } }
         }
         let seen = bus.events[n]
@@ -86,7 +97,7 @@ priv fn check_vectors(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
     let entries = std.sys.Fs.list(root)?
     for entry in entries {
         if !entry.name.ends_with(".json") { continue }
-        let file = std.sys.Fs.read(std.path.join(root, entry.name))?
+        let file = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root, entry.name), VECTOR_FILE_LIMIT)?
         let rows = std.json.Cursor.new(file)
         let report = true
         while rows.next_elem()? is .Some(row) {
@@ -94,12 +105,15 @@ priv fn check_vectors(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
             if !problem.is_empty() {
                 failed += 1
                 if report {
-                    let name = row.field("name")?.as_str()?
+                    let name = diagnostic_label(row.field("name")?.as_str()?)
                     std.sys.Stdio.eprintln("$name $problem")
                     report = false
                 }
             }
             total += 1
+        }
+        if !rows.at_end() {
+            fail std.json.Bad { at: rows.offset(), expected: "end of vector file", found: .Other }
         }
     }
     std.sys.Stdio.write_out("$total instruction vectors, $failed failed\n")?

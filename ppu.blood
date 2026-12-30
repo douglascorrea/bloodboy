@@ -306,7 +306,7 @@ priv fn video_cycle(mut v: Video, mut mem: Vec<u8>, dots: u16, color: bool, dma_
     if v.mode == 3 {
         for dot in 0..dots.to_u64() {
             if io.addr != 0 { apply_pixel_write(v, mut mem, io, dot) }
-            if v.x < WIDTH {
+            if v.line < HEIGHT && v.x < WIDTH {
                 render_dot(mut v, mem, color, dma_pos)
             } else {
                 // The last pixel is visible one dot before mode 0.

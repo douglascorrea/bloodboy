@@ -34,6 +34,12 @@ priv fn valid_board(s: Board, cart: Cartridge, deadline: u64) -> bool {
         || s.serial_timer >= 512 || s.serial_bits > 7 || s.reload_phase > 2 || s.switch_delay > SWITCH_WAIT || (!cart.color && s.switch_delay > 0) { return false }
     if s.mem[0xff68] & 64 != 0 || s.mem[0xff6a] & 64 != 0 { return false }
     let v = s.video
+    // LCD startup can enter pixel transfer independently of the mode bits.
+    // Only the first 80 dots of the first visible line can be in this state.
+    if v.starting && (v.line != 0 || v.mode != 0 || v.dot >= 80 || !v.first_line || s.mem[0xff40] & 128 == 0) { return false }
+    if v.mode == 2 && v.dot >= 80 { return false }
+    if s.mem[0xff44] > 153 || s.dma_start > 2 || s.dma_source >= 0xe000 { return false }
+    if !cart.color && (s.fast || s.transfer || s.hdma || v.fast_start) { return false }
     if v.screen.len() != FRAME_BYTES || v.pixels.len() != FRAME_BYTES
         || v.priority.len() != WIDTH || v.list.len() != 10 || v.objects.len() != WIDTH
         || v.count > 10 || v.next_object > v.count || ((v.stall > 0 || v.object_ready) && v.next_object == 0)
@@ -129,7 +135,7 @@ priv fn save_slot(m: Machine, peer: [Machine], path: str, slot: u64) -> bool nee
 
 priv fn load_slot(mut m: Machine, mut peer: Vec<Machine>, path: str, slot: u64) -> bool needs { std.sys.Fs } {
     let name = slot_path(path, slot, peer)
-    let .Ok(raw) = try std.sys.Fs.read_regular_bounded(name, STATE_LIMIT * 2 + 4) else { return false }
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(name, STATE_LIMIT * 2 + 4) else { return false }
     resume_checkpoint(mut m, mut peer, raw)
 }
 
@@ -150,13 +156,13 @@ priv fn read_battery(mut m: Machine, path: str, now: u64) -> bool needs { std.sy
     if !m.bus.cart.battery { return true }
     let size = m.bus.cart.ram_size
     if size != 0 && std.sys.Fs.exists("$path.sav")? {
-        let data = std.sys.Fs.read_regular_bounded("$path.sav", size)?
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$path.sav", size)?
         if data.len() != size { return false }
         m.bus.board.mapper.ram = std.bytes.Bytes.into_vec(move data)
     }
     if m.bus.cart.timer {
         if std.sys.Fs.exists("$path.rtc")? {
-            let raw = std.sys.Fs.read_regular_bounded("$path.rtc", 128)?
+            let raw = std.sys.Fs.read_regular_bounded_nofollow("$path.rtc", 128)?
             let .Some(clock) = (decode_rtc(raw) ?? .None) else { return false }
             m.bus.board.mapper.rtc = clock
         }

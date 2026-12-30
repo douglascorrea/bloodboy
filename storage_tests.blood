@@ -42,6 +42,43 @@ test "a corrupt or foreign state cannot partially replace memory" (seed: u64, mu
     assert m.cpu.a == 93
 }
 
+test "startup and VBlank restore individually but never in combination" {
+    for color in [false, true] {
+        let m = test_machine()?
+        m.bus.cart.color = color
+        reset(mut m)
+        let vblank = state_bytes(m)
+        assert restore(mut m, vblank)
+        write_bus(mut m.bus, 0xff40, 0)
+        write_bus(mut m.bus, 0xff40, 0x91)
+        let startup = state_bytes(m)
+        assert restore(mut m, startup)
+        assert m.bus.board.video.starting
+        assert restore(mut m, vblank)
+        m.bus.board.video.starting = true
+        m.bus.board.video.first_line = true
+        let invalid = state_bytes(m)
+        assert restore(mut m, startup)
+        assert !restore(mut m, invalid)
+        assert m.bus.board.video.starting && m.bus.board.video.line == 0
+        frame(mut m)
+        assert valid_board(m.bus.board, m.bus.cart, m.deadline)
+    }
+}
+
+test "a checksummed but impossible second display cannot change either linked machine" {
+    let m = test_machine()?
+    let peer: Vec<Machine> = [test_machine()?]
+    peer[0].bus.board.video.starting = true
+    let invalid = checkpoint(m, peer)
+    peer[0].bus.board.video.starting = false
+    m.cpu.a = 33
+    peer[0].cpu.a = 44
+    assert !resume_checkpoint(mut m, mut peer, invalid)
+    assert m.cpu.a == 33 && peer[0].cpu.a == 44
+    assert !peer[0].bus.board.video.starting
+}
+
 test "battery RAM survives reset and a new cartridge session with a running clock" {
     provide { std.sys.MemFs } {
         let m = test_machine()?
@@ -62,6 +99,23 @@ test "battery RAM survives reset and a new cartridge session with a running cloc
         assert !load_slot(mut other, mut peer, "pocket.gb", 3)
         assert load_slot(mut other, mut peer, "pocket.gb", 2)
         assert other.cpu.l == m.cpu.l
+    }
+}
+
+test "save files beside a cartridge cannot redirect reads through a symbolic link" {
+    provide { std.sys.MemFs } {
+        let m = test_machine()?
+        let peer: Vec<Machine> = []
+        m.bus.board.mapper.dirty = true
+        flush_battery(mut m, "original.gb")?
+        assert save_slot(m, peer, "original.gb", 1)
+        std.sys.Fs.symlink("original.gb.sav", "copy.gb.sav")?
+        std.sys.Fs.symlink("original.gb.rtc", "clock.gb.rtc")?
+        std.sys.Fs.symlink("original.gb.slot1.state", "copy.gb.slot1.state")?
+        assert (try read_battery(mut m, "copy.gb", 0)).is_err()
+        assert (try read_battery(mut m, "clock.gb", 0)).is_err()
+        assert !load_slot(mut m, mut peer, "copy.gb", 1)
+        assert load_slot(mut m, mut peer, "original.gb", 1)
     }
 }
 

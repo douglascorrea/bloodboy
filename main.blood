@@ -97,6 +97,14 @@ priv fn input_at(presses: [Press], n: u64) -> u8 {
     keys
 }
 
+// A filename or vector name is one label, even when it contains line breaks.
+priv fn diagnostic_label(name: str) -> str {
+    if name.len() <= 192 { return std.text.escape_term_hazards(name) }
+    let end = name.floor_char_boundary(192)
+    let prefix = std.text.escape_term_hazards(name[0..end].clone())
+    "$prefix..."
+}
+
 // Preserve readable test output without passing cartridge control bytes to the terminal.
 priv fn readable(bytes: [u8]) -> str {
     let encoded = std.bytes.Bytes.new()
@@ -160,7 +168,7 @@ priv fn headless(opts: Options) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys
     if !peer.is_empty() { std.sys.Stdio.write_out(diagnostics(peer[0], opts.peek))? }
     if !opts.png.is_empty() {
         let ok = if opts.render_ui { render_window(m, peer, opts) } else { capture(opts.png, m, peer, opts.palette) }
-        if !ok { std.sys.Stdio.eprintln("Could not write ${opts.png}"); return 2 }
+        if !ok { std.sys.Stdio.eprintln("Could not write ${diagnostic_label(opts.png)}"); return 2 }
     }
     if m.cpu.locked || (!peer.is_empty() && peer[0].cpu.locked) { 1 } else { 0 }
 }
@@ -177,10 +185,15 @@ With no cartridge, the native file picker opens. ? shows controls. Return skips 
 Key masks are decimal. Right 1, Left 2, Up 4, Down 8, A 16, B 32, Select 64, Start 128.
 """
 
-pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
+pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, ui.WindowHost } {
         let args = std.os.args()
-        if args.len() == 2 && args[0] == "--vectors" { return check_vectors(args[1])? }
+        if args.len() == 2 && args[0] == "--vectors" {
+            return check_vectors(args[1]) catch {
+                std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid SM83 instruction vector"); 2 }
+                _ => { std.sys.Stdio.eprintln("Cannot read vectors. Use regular JSON files up to 1 MiB each."); 2 }
+            }
+        }
         if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.write_out(HELP)?; return 0 }
         let .Some(opts) = parse_options(args) else { std.sys.Stdio.eprintln(HELP); return 2 }
         if opts.frames > 0 && !opts.native_frames { return headless(opts)? }
