@@ -1,16 +1,34 @@
+# Toolchains, local configuration and build output
 .local/
 .blood/
-*.gb
-*.gbc
-*.zip
-*.sav
-*.rtc
-*.state
-*.gb.*.png
-*.gbc.*.png
-*.zip.*.png
+.env
+.env.*
 .DS_Store
 /bloodboy
 *.o
 *.dylib
 /dist/
+
+# Private cartridges, firmware, test corpora and player data
+roms/
+/game-boy-test-roms*/
+/sm83/
+/dusk
+*.gbz
+*.sgb
+*.ips
+*.bps
+*.[gG][bB]
+*.[gG][bB][cC]
+*.[rR][oO][mM]
+*.[bB][iI][nN]
+*.[zZ][iI][pP]
+*.[sS][aA][vV]
+*.[rR][tT][cC]
+*.[sS][tT][aA][tT][eE]
+
+# Root CLI captures and automatic captures beside a cartridge
+/*.[pP][nN][gG]
+*.[gG][bB].*.png
+*.[gG][bB][cC].*.png
+*.[zZ][iI][pP].*.png

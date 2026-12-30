@@ -1,0 +1,132 @@
+// Generate a small original DMG cartridge. Fly the bird with the D-pad.
+// The demo starts at $0100 and deliberately omits the commercial boot logo.
+namespace bloodboy.dusk
+
+priv fn pine(x: i32, y: i32, height: i32) -> bool {
+    if y < 0 || y > height { return false }
+    let dx = x.abs()
+    dx <= 1 || (y < height - 3 && dx <= (y / 3 + y % 6) / 2)
+}
+
+priv fn pixel(x: i32, y: i32) -> u8 {
+    // Silhouettes on the two shores.
+    let bank = (x - 81).abs()
+    if y <= 91 && y >= 112 - bank / 2 + (x / 5) % 3 { return 3 }
+    if pine(x - 6, y - 26, 62) || pine(x - 20, y - 48, 45) || pine(x - 32, y - 69, 29)
+        || pine(x - 153, y - 43, 42) || pine(x - 142, y - 61, 29) { return 3 }
+    if y >= 100 && bank >= 72 - (y - 100) * 2 + (y % 4) * 3 { return 3 }
+    if y >= 127 + ((x - 86).abs() / 4) % 5 - (x - 86).abs() / 6 { return 3 }
+    if y >= 86 {
+        let ripple = (y * 17 + y / 3) % 27
+        if (x - 102 + ripple / 2 - 6).abs() < 20 - (y - 86) / 3 && y % 4 != 1 { return 0 }
+        if y % 5 == 0 && (x + ripple) % 33 < 11 { return 2 }
+        return 1
+    }
+
+    // Far mountain, ridgeline, sun and clouds.
+    let ridge = 83 - (x - 93).abs() / 4 - ((x + 7) % 26 - 13).abs() / 2
+    if y >= ridge { return 3 }
+    let peak = (x - 56).abs() * 3 / 4 + 38
+    if y >= peak {
+        if y < 49 + ((x / 2) % 5) && x + y % 4 < 60 { return 0 }
+        if x - y / 3 > 43 && y > 52 { return 3 }
+        return 2
+    }
+    if (x - 103) * (x - 103) + (y - 53) * (y - 53) < 23 * 23 {
+        if y == 59 || y == 65 || y == 66 || (y % 3 == 0 && y > 67) { return 1 }
+        return 0
+    }
+    if (y == 28 && x > 17 && x < 51) || (y == 26 && x > 27 && x < 42)
+        || (y == 44 && x > 117 && x < 143) || (y == 46 && x > 128 && x < 152)
+        || (y == 51 && x > 69 && x < 85) { return 0 }
+    1
+}
+
+// Encode two bitplanes per row. Share identical tiles to fit the DMG tile set.
+priv fn background(mut rom: Vec<u8>) {
+    let tiles: Vec<[u8; 16]> = []
+    for i in 0u64..360 {
+        let tile: [u8; 16] = [0; 16]
+        for y in 0u64..8 {
+            for x in 0u64..8 {
+                let shade = pixel((i % 20 * 8 + x).to_i32(), (i / 20 * 8 + y).to_i32())
+                let shift = (7 - x).to_u8()
+                tile[y * 2] |= (shade & 1) << shift
+                tile[y * 2 + 1] |= (shade >> 1) << shift
+            }
+        }
+        let id = for j in 0..tiles.len() {
+            if tiles[j] == tile { break j }
+        } else { tiles.len() }
+        if id == tiles.len() {
+            assert id < 254
+            for k in 0u64..16 { rom[0x200 + id * 16 + k] = tile[k] }
+            tiles.push(tile)
+        }
+        rom[0x1a00 + i / 20 * 32 + i % 20] = id.to_u8()
+    }
+}
+
+priv fn put(mut rom: Vec<u8>, at: u64, data: [u8]) {
+    for i in 0..data.len() { rom[at + i] = data[i] }
+}
+
+@overflow(wrap)
+priv fn make_rom() -> Vec<u8> {
+    let rom: Vec<u8> = Vec.filled(32768, 0)
+    put(mut rom, 0x100, [0xc3, 0x50, 0x01]) // JP $0150
+    put(mut rom, 0x134, [68, 85, 83, 75]) // DUSK
+    for i in 0x134u64..0x14d { rom[0x14d] -= rom[i] + 1 }
+    background(mut rom)
+    // Two wing poses at tile IDs 254 and 255.
+    let up: [u8; 8] = [0, 0x81, 0x42, 0x66, 0x3c, 0x18, 0, 0]
+    let down: [u8; 8] = [0, 0, 0, 0x18, 0x7e, 0xc3, 0x81, 0]
+    for y in 0u64..8 {
+        for plane in 0u64..2 {
+            rom[0x11e0 + y * 2 + plane] = up[y]
+            rom[0x11f0 + y * 2 + plane] = down[y]
+        }
+    }
+    put(mut rom, 0x150, [
+        0xf3, 0xaf, 0xe0, 0x40, // DI, LCD off
+        0x21, 0x00, 0x02, 0x11, 0x00, 0x80, 0x01, 0x40, 0x1a, // HL=ROM, DE=VRAM, BC=bytes
+        0x2a, 0x12, 0x13, 0x0b, 0x78, 0xb1, 0x20, 0xf8, // copy tiles and map
+        0x3e, 0xe4, 0xe0, 0x47, 0xe0, 0x48, // BGP and OBP0
+        0x3e, 0x24, 0xe0, 0x49, // light bird against dark scenery
+        0x06, 80, 0x0e, 45, 0x16, 0, // B=X, C=Y, D=animation counter
+        0x3e, 0x93, 0xe0, 0x40, 0xc3, 0x80, 0x01, // LCD on, JP $0180
+    ])
+    put(mut rom, 0x180, [
+        0xf0, 0x44, 0xfe, 144, 0x38, 0xfa, // wait for VBlank
+        0x3e, 0x20, 0xe0, 0, 0xf0, 0, 0xf0, 0, 0x2f, // read active-low D-pad
+        0xcb, 0x47, 0x28, 1, 0x04, 0xcb, 0x4f, 0x28, 1, 0x05, // right, left
+        0xcb, 0x57, 0x28, 1, 0x0d, 0xcb, 0x5f, 0x28, 1, 0x0c, // up, down
+        0x78, 0xfe, 8, 0x30, 1, 0x04, 0xfe, 161, 0x38, 1, 0x05, // clamp X
+        0x79, 0xfe, 16, 0x30, 1, 0x0c, 0xfe, 153, 0x38, 1, 0x0d, // clamp Y
+        0x21, 0, 0xfe, 0x79, 0x22, 0x78, 0x22, // write Y and X to OAM
+        0x14, 0x7a, 0xcb, 0x37, 0xf6, 0xfe, 0x22, // alternate the sprite every 16 frames
+        0x79, 0xfe, 84, 0x3e, 0, 0x38, 2, 0x3e, 0x10, 0x77, // switch to OBP1 below the peaks
+        0xf0, 0x44, 0xfe, 144, 0x30, 0xfa, 0xc3, 0x80, 0x01, // wait for line 0 and repeat
+    ])
+    rom
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let rom = make_rom()
+        let fd = std.sys.Fs.open("dusk.gb", .CreateNew) catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                std.sys.Stdio.eprintln("dusk.gb already exists. Move it aside before generating a new copy.")
+                return 1
+            }
+            e => fail e
+        }
+        {
+            errdefer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, rom)?
+        }
+        std.sys.Fs.close(move fd)?
+        std.sys.Stdio.write_out("Wrote dusk.gb. Use the D-pad to fly.\n")?
+        0
+    }
+}

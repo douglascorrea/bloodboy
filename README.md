@@ -1,20 +1,45 @@
 # Bloodboy
 
-A Game Boy and Game Boy Color emulator written in [Blood](https://github.com/anomalyco/blood). The native desktop window has a clickable handheld, a screen-only view and a two-player link cable. Startup animates an original **Blood** wordmark. Each cartridge starts at its post-boot entry point with its own bytes and credits intact.
+A Game Boy and Game Boy Color emulator written in [Blood](https://github.com/anomalyco/blood). Play in a clickable handheld, switch to just the LCD, or link two cartridges on the same Mac.
 
-## Play
+**This project was mostly vibe coded.** I wanted to see how quickly coding agents could build a working emulator in Blood, how fast that emulator would run, and how closely the code would match real hardware. An emulator makes the last question unusually concrete. You can check a single instruction down to its bus cycles, then play a game and compare every pixel.
 
-Use a cartridge dump you own. The app accepts raw `.gb` and `.gbc` files and ZIP archives containing one cartridge. It checks the header and reads the ROM in memory, including when it is inside a directory in the ZIP. The build includes no game or commercial boot ROM.
+<p align="center">
+  <img src="docs/images/boot.png" width="43%" alt="Bloodboy at startup with the original Blood wordmark on the olive LCD">
+  <img src="docs/images/dusk.png" width="43%" alt="Dusk in Bloodboy’s native handheld, showing a bird over a mountain lake in the Ember palette">
+</p>
+
+<p align="center"><a href="#try-it">Quick start</a> · <a href="docs/playing.md">Controls and saves</a> · <a href="docs/testing.md">Tests and performance</a> · <a href="CONTRIBUTING.md">Contributing</a></p>
+
+## Try it
+
+The tested build is for **Apple Silicon, macOS 15+ and Xcode Command Line Tools 16.3+**. If needed, run `xcode-select --install` and finish the installation first.
 
 ```sh
-./bloodboy Tetris.zip
-./bloodboy Tetris.zip --link Tetris.zip
-./bloodboy
+git clone https://github.com/douglascorrea/bloodboy.git
+cd bloodboy
+
+# Skip these two lines if Blood 0.0.27 is already on your PATH.
+scripts/setup-macos.sh
+export PATH="$PWD/.local/toolchain:$PATH"
+
+blood pkg fetch
+blood build --frozen --release -o bloodboy
+blood run examples/dusk.blood
+./bloodboy dusk.gb --palette 2
 ```
 
-Launching without a path opens the native file picker. **Return** skips the Blood animation. In Tetris, wait for the game's own notice to finish, then press **Return** on the title screen. Press **?** for keyboard help.
+Fly the bird with the **arrow keys**. Hold **Backspace** to rewind its flight. Press **C** to change the palette or **?** for help.
 
-For a local two-player game, start both cartridges with `--link`, or use **Link** and choose another file. Set up two-player mode inside the game. For Tetris, press Right on the left console to choose two players and Return to start. Each side runs its own CPU, display, sound hardware and cartridge memory.
+[Dusk](examples/dusk.blood) is an original demo you build from source. It runs on the emulated CPU and reads the emulated joypad. The generator creates `dusk.gb` once and refuses to overwrite it. The [setup script](scripts/setup-macos.sh) verifies the SHA-256 of the [pinned Blood release](https://github.com/anomalyco/blood/releases/tag/v0.0.27) before unpacking it under `.local/`. It makes no system-wide changes.
+
+## Play your own games
+
+```sh
+./bloodboy                              # Open the native file picker
+./bloodboy "path/to/game.gbc"           # Also accepts .gb or a ZIP with one cartridge
+./bloodboy game.gb --link partner.gb    # Two consoles and a local link cable
+```
 
 | Control | Player 1 | Player 2 |
 | --- | --- | --- |
@@ -22,103 +47,49 @@ For a local two-player game, start both cartridges with `--link`, or use **Link*
 | A / B | X / Z | H / G |
 | Start / Select | Return / Space | Y / T |
 
-| Action | Shortcut |
-| --- | --- |
-| Pause or resume / advance one frame | P / N |
-| Rewind about 15 seconds / run at 3× | Hold Backspace / hold Tab |
-| Change slot / save / load | V / F5 / F8 |
-| Open / reset / connect or disconnect a second cartridge | O / R / L |
-| Mute / cycle the four monochrome palettes | M / C |
-| Save a native-resolution PNG | U, also S in single player |
-| Show only the LCD / toggle macOS full screen | F / Control-Command-F |
-| Keyboard help / close help or exit screen-only mode | ? / Escape |
+**Return** skips the original Blood animation. Each cartridge starts at its post-boot entry point with its own code and credits intact. Bring your own permitted dumps. No commercial games, boot ROMs or test collections are bundled.
 
-Command-O, Command-R, Command-S and Command-L also open, reset, save and load. Without an overlay, Escape pauses or resumes. When switching windows, Bloodboy releases held keys.
+Press **P** to pause, **N** to advance one frame, **F5** to save and **F8** to load. Battery saves and snapshots live next to the cartridge or ZIP. See [the player guide](docs/playing.md) for shortcuts, file names, link play and scripted captures.
 
-## Build
-
-The tested target is Apple Silicon with macOS 15 or later and Xcode Command Line Tools 16.3 or newer. The project pins Blood **0.0.27** and its first-party packages. Follow [Blood's installation instructions](https://github.com/anomalyco/blood#get-started) to put `blood` on PATH. The desktop UI uses Blood's `ui` and `ui.desktop` packages. Audio goes to the system OpenAL framework.
-
-```sh
-blood build --release -o bloodboy
-./bloodboy --help
-```
-
-To also build the app bundle, install `librsvg` for the icon and run the macOS packaging script. It builds the command-line executable and creates a locally signed `dist/Bloodboy.app`. The script accepts `BLOOD=/path/to/blood` and can also use `.local/toolchain/blood` in this checkout.
+To build a double-clickable Mac app, install `librsvg` for the icon and run [the packager](scripts/build-macos.sh).
 
 ```sh
 brew install librsvg
 scripts/build-macos.sh
+open dist/Bloodboy.app
 ```
 
-## Saves and captures
+This also creates a ZIP in `dist/`. The app is ad-hoc signed for local use. See [building and troubleshooting](docs/building.md) for prerequisites, signing limits and manual setup.
 
-Bloodboy writes files beside the source cartridge or ZIP. Keep the directory writable. For example, an archive named `game.zip` may have the following files.
+## Where Blood comes in
 
-| File | Contents |
-| --- | --- |
-| `game.zip.sav` | Raw battery-backed RAM, automatically saved on changes and exit |
-| `game.zip.rtc` | Clock registers, fractional time and last synchronization time |
-| `game.zip.p2.sav`, `game.zip.p2.rtc` | Independent storage when this cartridge is used as player two |
-| `game.zip.slot1.state` | One of three single-player snapshots |
-| `game.zip.link-<peer CRC>.slot1.state` | A synchronized pair of snapshots |
-| `game.zip.<timestamp>.png` | A 160×144 picture, or 320×144 for a linked pair |
+- **Native UI.** Blood’s `ui` and `ui.desktop` packages handle the [window, event loop and file picker](session.blood). The [handheld](housing.blood) uses `ui.View` for buttons, menus and the LCD. Both screenshots above come from [the same UI running headlessly](screen.blood). OpenAL plays the audio.
+- **Compile-time instruction decoding.** A Blood [`@deriver` using `std.meta`](isa.blood) emits all 256 base and 256 CB-prefixed entries. The [CPU](cpu.blood) executes the same typed instructions against a cartridge bus or a test bus that records each cycle.
+- **Property testing.** Blood’s seeded tests cover behavior such as [wrapping the stack across address zero](cpu_tests.blood), [decoding CB operands](isa_tests.blood) and [restoring saved hardware state](storage_tests.blood). The [upstream Blood skill](https://github.com/anomalyco/blood/blob/v0.0.27/skills/blood/SKILL.md) explains the language and its tooling.
 
-Snapshots record the cartridge CRC, machine model, version and a checksum. Loading validates both halves before changing either linked machine. A restored or rewound battery-backed game will save its restored RAM on the next automatic write. Rewind history is in memory and is cleared on a reset, load or change of cartridge or link.
+## What the experiment showed
 
-## Record a repeatable run
+The project has **57 tests**, including **23 seeded properties**. Independent checks passed **500,000 instruction vectors**, **94 Mooneye ROMs** and **49 pixel-for-pixel LCD comparisons**. Three extended timing checks still differ from the hardware references. [See the cases, limits and reproduction steps](docs/testing.md).
+
+On an Apple M4 Pro, the release build ran 3,600 Dusk frames in **2.283 seconds** (median of five runs, about **26.4× real time**). That measures one headless workload. Interactive play uses real-time pacing. Development time and agent productivity were not measured in a controlled study.
 
 ```sh
-./bloodboy Tetris.zip --headless 89 --render-ui --png startup.png
-./bloodboy Tetris.zip --headless 900 --press 680:5:128 --press 720:5:128 --press 770:5:128 --png game.png
-./bloodboy Tetris.zip --headless 600 --peek FF44 --peek FF41
-./bloodboy Tetris.zip --frames 900 --skip-boot --mute --png window.png
-```
-
-- `--headless N` runs exactly N cartridge frames with fresh RAM and no battery or audio output. `--render-ui` includes the handheld and counts startup frames unless you pass `--skip-boot`. `--frames N` opens the interactive window, counts display frames and exits after the capture.
-- `--press START:DURATION:MASK` holds a button for a zero-based interval of cartridge frames. Use `--press2` for the right console. Repeat either option for a sequence. Overlapping masks combine. The decimal bits are Right 1, Left 2, Up 4, Down 8, A 16, B 32, Select 64 and Start 128.
-- `--peek HEX` reads a final bus address. Diagnostics include registers, LCD checksum, VBlank count, serial output and recognized test RAM.
-- `--dmg` forces the monochrome model. `--palette 0` through `3` select Olive, Mono, Ember and Glacier. A Color cartridge normally uses its native colors.
-
-## How it works
-
-- [Opcode generation](isa.blood) uses a Blood `@deriver` and `std.meta` to generate the 256 base and 256 CB-prefixed decoder entries at compile time. The instruction fields select typed operations, registers, conditions and bit numbers. Eleven undefined base opcodes lock the CPU. The [executor](cpu.blood) uses the same cycle-level bus interface for normal emulation and isolated instruction tests.
-- [The bus](bus.blood) handles banked memory, interrupts, timers, OAM DMA, general and HBlank DMA and the Color speed switch. [Cartridge support](mapper.blood) covers ROM-only, ROM with RAM, MBC1, MBC1M, MBC2, MBC3, MBC30 and MBC5. The MBC3 clock tracks fractional seconds while powered and elapsed wall time between sessions.
-- [Video](ppu.blood) models 456 dots per scanline, background and window fetches, sprite search and priority, palette writes during a line and LCD interrupts. [Audio](apu.blood) synthesizes two pulse channels, wave RAM and noise at 48 kHz stereo. [Local link](link.blood) schedules the two consoles in LCD dots and shifts serial bits between them.
-- [The native session](session.blood) handles input, presentation, pacing, sound, the file picker and persistence. [Panel tests](panel_tests.blood) drive Blood UI events, including pointer release outside a control. The [upstream Blood skill](https://github.com/anomalyco/blood/blob/v0.0.27/skills/blood/SKILL.md) documents the compiler, package and test workflows.
-
-## Verification
-
-```sh
-blood check --all-errors
-blood lint
 blood test
 blood test --release --engine native
-blood test --engine native --seeds 4096
-scripts/test-tetris.sh Tetris.zip
+scripts/test-dusk.sh
+scripts/benchmark.sh
 ```
 
-The seeded run exercises the properties. Run the ordinary suite too for fixed examples. The Tetris test needs a local Game Boy Tetris 1.1 dump. It replays a one-player line clear for 124 points, then a two-player handshake with different inputs on each side. It compares the actual LCD checksums.
+## Compatibility
 
-For independent tests, unpack [game-boy-test-roms v7.0](https://github.com/c-sp/game-boy-test-roms/releases/tag/v7.0) and check out [SingleStepTests/sm83](https://github.com/SingleStepTests/sm83/tree/f9c30210245dd691661db39f5ace022c465ecc2f). Use the directory containing `blargg/` and `mooneye-test-suite/`. The main integration script uses FFmpeg for pixel comparisons. Omit the second argument to run the ROM tests alone.
+Bloodboy emulates the original monochrome Game Boy and native Game Boy Color, including the [PPU](ppu.blood), [four audio channels](apu.blood), [timers and DMA](bus.blood), [local serial link](link.blood) and [ROM, RAM, MBC1, MBC1M, MBC2, MBC3, MBC30 and MBC5 cartridges](mapper.blood). MBC3 clock data persists across sessions.
 
-```sh
-scripts/verify-roms.sh /path/to/game-boy-test-roms /path/to/sm83/v1
-scripts/timing-report.sh /path/to/game-boy-test-roms
-```
+Super Game Boy features, Color compatibility palettes for monochrome games, specialty cartridges such as MBC6, MBC7 and the Camera, printer support, physical rumble and network play are outside the current scope. Other host platforms are unverified.
 
-The main integration run passed all 500,000 instruction vectors, 66 applicable Mooneye acceptance tests, 28 Mooneye mapper tests and 49 exact LCD comparisons. The latter include all 24 Mealybug DMG images, both Acid2 images, CGB Acid Hell, Blargg CPU and audio tests, and RTC3Test. Blargg's OAM corruption suite is checked through its cartridge RAM result. [The vector runner](conformance.blood) compares registers, memory and bus cycles with explicit handling for STOP padding and HALT/STOP idle samples.
+## Contributing and credits
 
-The extended timing report runs independently and exits nonzero on failures. It currently passes 480 of 482 scored GBMicrotests and 31 of 32 AGE model checks. Another 31 GBMicrotest programs do not publish a verdict, including the one-NOP `temp.gb` that runs into an invalid opcode. Three differences remain.
+[Contributions](CONTRIBUTING.md) are welcome, especially a small test that explains a hardware discrepancy. Please [report security concerns privately](SECURITY.md) and leave ROMs, saves and personal paths out of issues and pull requests.
 
-| Diagnostic | Observed result |
-| --- | --- |
-| [halt_op_dupe_delay](https://github.com/aappleby/GBMicrotest/blob/463eb6bc0fe31d61781ef63060ad6d74090c0255/tests/halt_op_dupe_delay.s) | DIV reads `01`, the ROM expects `55`. |
-| [stat_write_glitch_l154_d](https://github.com/aappleby/GBMicrotest/blob/463eb6bc0fe31d61781ef63060ad6d74090c0255/tests/stat_write_glitch_l154_d.s) | IF reads `E1` with VBlank pending, the ROM expects `E0`. |
-| [oam-write-dmgC](https://github.com/c-sp/age-test-roms/blob/master/src/oam/oam-write.inc) | Writes at the edge of DMG object memory access differ on the third timing sample. |
+Hardware references include [Pan Docs](https://gbdev.io/pandocs/), [gb-opcodes](https://github.com/gbdev/gb-opcodes) and [AGE](https://github.com/c-sp/AGE). Thanks to the [hardware test authors](docs/testing.md#independent-test-suites) and the [Blood project](https://github.com/anomalyco/blood).
 
-## Scope
-
-The supported models are the original monochrome Game Boy and native Game Boy Color. This project omits Super Game Boy features, Color compatibility palettes for monochrome games, specialty mappers such as MBC6 and MBC7, camera and printer peripherals, physical rumble and network play. The link runs two cartridges on one machine. The Mac build is ad-hoc signed for local use. Other platforms are unverified.
-
-Hardware references include [Pan Docs](https://gbdev.io/pandocs/), [gb-opcodes](https://github.com/gbdev/gb-opcodes) and [AGE](https://github.com/c-sp/AGE). The integration tests also use [Mooneye](https://github.com/Gekkio/mooneye-test-suite), [Blargg](https://github.com/retrio/gb-test-roms) and [Mealybug Tearoom](https://github.com/mattcurrie/mealybug-tearoom-tests) through the test bundle.
+Bloodboy and the Dusk example are released under the [MIT License](LICENSE). [Third-party notices](licenses/README.md) accompany the Mac build. Bloodboy is an independent project unaffiliated with Nintendo.
